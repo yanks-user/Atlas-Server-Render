@@ -24,6 +24,8 @@ const MESSAGE_TYPES = Object.freeze({
   // Gérant -> serveur
   CREATE_CHANNEL: 'create-channel', // { name }
   RENAME_CHANNEL: 'rename-channel', // { channelId, name }
+  // Change l'ordre des canaux (glisser-déposer) : le canal se place juste avant beforeId, ou en dernier si beforeId est null
+  MOVE_CHANNEL: 'move-channel',     // { channelId, beforeId | null }
   DELETE_CHANNEL: 'delete-channel', // { channelId }  ses membres se retrouvent hors canal
   MOVE_MEMBER: 'move-member',       // { memberId, channelId | null }
   // Une case de la matrice par requête : chaque clic s'applique à l'état réel, sans en écraser un autre
@@ -177,6 +179,7 @@ const COMMAND_PERMISSIONS = new Map([
   [MESSAGE_TYPES.CREATE_CHANNEL, PERMISSIONS.MANAGE_CHANNELS],
   [MESSAGE_TYPES.RENAME_CHANNEL, PERMISSIONS.MANAGE_CHANNELS],
   [MESSAGE_TYPES.DELETE_CHANNEL, PERMISSIONS.MANAGE_CHANNELS],
+  [MESSAGE_TYPES.MOVE_CHANNEL, PERMISSIONS.MANAGE_CHANNELS],
   [MESSAGE_TYPES.MOVE_MEMBER, PERMISSIONS.MOVE_MEMBERS],
   [MESSAGE_TYPES.SET_HEARING, PERMISSIONS.MANAGE_ROUTING],
   [MESSAGE_TYPES.SET_BROADCAST, PERMISSIONS.MANAGE_ROUTING],
@@ -359,6 +362,9 @@ const PARSERS = {
   },
 
   [MESSAGE_TYPES.DELETE_CHANNEL]: ({ channelId }) => (isId(channelId) ? { channelId } : 'Canal invalide.'),
+  [MESSAGE_TYPES.MOVE_CHANNEL]: ({ channelId, beforeId }) => (isId(channelId) && (beforeId === null || isId(beforeId)) && beforeId !== channelId
+    ? { channelId, beforeId }
+    : 'Déplacement de canal invalide.'),
 
   [MESSAGE_TYPES.MOVE_MEMBER]: ({ memberId, channelId }) => (isId(memberId) && isChannelOrNone(channelId)
     ? { memberId, channelId }

@@ -297,6 +297,19 @@ class Session {
     channel.name = name;
   }
 
+  /**
+   * Change l'ordre des canaux : celui-ci se place juste avant `beforeId`, ou en dernier si `beforeId` est null.
+   * L'ordre est celui de la liste de tous (et des sessions gardées ou sauvegardées) ; rien d'autre ne change.
+   */
+  moveChannel(channelId, beforeId) {
+    const channel = this.#channel(channelId);
+    if (beforeId !== null) this.#channel(beforeId);
+    const others = [...this.channels.values()].filter((c) => c.id !== channelId);
+    const index = beforeId === null ? others.length : others.findIndex((c) => c.id === beforeId);
+    others.splice(index, 0, channel);
+    this.channels = new Map(others.map((c) => [c.id, c]));
+  }
+
   /** Supprime un canal : ses membres se retrouvent hors canal, les règles qui le citent sont retirées. */
   deleteChannel(channelId) {
     this.#channel(channelId);

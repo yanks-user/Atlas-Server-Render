@@ -403,6 +403,7 @@ function createSignalingServer({
       case MESSAGE_TYPES.CREATE_CHANNEL: session.createChannel(message.name); break;
       case MESSAGE_TYPES.RENAME_CHANNEL: session.renameChannel(message.channelId, message.name); break;
       case MESSAGE_TYPES.DELETE_CHANNEL: session.deleteChannel(message.channelId); break;
+      case MESSAGE_TYPES.MOVE_CHANNEL: session.moveChannel(message.channelId, message.beforeId); break;
       case MESSAGE_TYPES.MOVE_MEMBER: session.moveMember(message.memberId, message.channelId); break;
       case MESSAGE_TYPES.SET_HEARING: session.setHearing(message.channelId, message.sourceId, message.enabled); break;
       case MESSAGE_TYPES.SET_BROADCAST: session.setBroadcast(message.channelId, message.enabled); break;
