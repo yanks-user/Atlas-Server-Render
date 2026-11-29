@@ -42,6 +42,8 @@ const MESSAGE_TYPES = Object.freeze({
   SET_MANAGER: 'set-manager',       // { memberId }  passe la main
   SET_ROLE: 'set-role',             // { memberId, role }  voir ROLES, ou l'identifiant d'un rôle personnalisé
   SAVE_ROLE: 'save-role',           // { id?, name, permissions }  sans id : crée le rôle personnalisé
+  // Rôle donné aux arrivants (voir ROLES, ou l'identifiant d'un rôle personnalisé ; jamais « gérant »)
+  SET_DEFAULT_ROLE: 'set-default-role', // { role }
   DELETE_ROLE: 'delete-role',       // { id }  ceux qui l'ont redeviennent joueurs
   REGENERATE_CODE: 'regenerate-code', // {}  nouveau code ; l'ancien ne permet plus de rejoindre
   // Champs absents inchangés ; réglages : voir DEFAULT_SESSION_SETTINGS
@@ -195,6 +197,7 @@ const MANAGER_TYPES = new Set([
   MESSAGE_TYPES.SET_ROLE,
   MESSAGE_TYPES.SAVE_ROLE,
   MESSAGE_TYPES.DELETE_ROLE,
+  MESSAGE_TYPES.SET_DEFAULT_ROLE,
   MESSAGE_TYPES.REGENERATE_CODE,
   MESSAGE_TYPES.SET_SESSION_SETTINGS,
 ]);
@@ -285,6 +288,8 @@ function parseTemplate(template) {
   // Nom absent ou invalide : la session n'en a simplement pas
   const name = cleanText(template.name, SESSION_NAME_LENGTH);
   const parsed = { channels, name, settings: parseSettings(template.settings) };
+  // Rôle par défaut des arrivants (absent des anciens modèles) : vérifié par la session, qui ignore un rôle inconnu
+  if (typeof template.defaultRole === 'string' && isId(template.defaultRole) && template.defaultRole !== 'manager') parsed.defaultRole = template.defaultRole;
   // Absents d'un ancien modèle : la session garde ceux qu'elle a
   if (template.customRoles === undefined) return parsed;
   const customRoles = parseCustomRoles(template.customRoles);
@@ -406,6 +411,7 @@ const PARSERS = {
   },
 
   [MESSAGE_TYPES.DELETE_ROLE]: ({ id }) => (isId(id) ? { id } : 'Rôle invalide.'),
+  [MESSAGE_TYPES.SET_DEFAULT_ROLE]: ({ role }) => (isId(role) && role !== 'manager' ? { role } : 'Rôle invalide.'),
 
   // name : texte (vide = sans nom) ; droits : booléens. Au moins un champ.
   [MESSAGE_TYPES.SET_SESSION_SETTINGS]: ({ name, ...rights }) => {

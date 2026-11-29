@@ -108,6 +108,8 @@ class Session {
     this.settings = { ...DEFAULT_SESSION_SETTINGS };
     /** @type {Map<string, { id: string, name: string, permissions: string[] }>} */
     this.customRoles = new Map();
+    // Rôle donné à qui arrive pour la première fois (choisi par le gérant) : joueur, adjoint, auditeur ou un rôle personnalisé
+    this.defaultRole = ROLES.MEMBER;
     /** @type {Map<string, { id: string, name: string, hears: Set<string>, broadcast: boolean, priority: boolean }>} */
     this.channels = new Map();
     /** Ordre d'insertion = ordre d'arrivée. */
@@ -179,7 +181,7 @@ class Session {
     // (ou le gérant l'y place). Son rôle l'attend s'il en avait un
     const lastChannel = identityHash ? this.#lastChannels.get(identityHash) : undefined;
     const channelId = lastChannel && this.channels.has(lastChannel) ? lastChannel : null;
-    this.members.set(id, { id, nickname, channelId, connected: true, role: this.#roles.get(identityHash) ?? ROLES.MEMBER, identityToken, identityHash });
+    this.members.set(id, { id, nickname, channelId, connected: true, role: this.#roles.get(identityHash) ?? this.defaultRole, identityToken, identityHash });
     if (this.#managerHash === undefined || returningManager) this.setManager(id);
   }
 
@@ -232,9 +234,14 @@ class Session {
     if (!BASE_ROLES.has(role) && !this.customRoles.has(role)) throw new SessionError(ERROR_CODES.ROLE_NOT_FOUND, 'Ce rôle n\'existe plus.');
     const member = this.#member(memberId);
     member.role = role;
-    if (!member.identityHash) return;
-    if (role === ROLES.MEMBER) this.#roles.delete(member.identityHash);
-    else this.#roles.set(member.identityHash, role);
+    // Retenu même pour « Joueur » : à son retour, il ne reprend pas le rôle par défaut des arrivants
+    if (member.identityHash) this.#roles.set(member.identityHash, role);
+  }
+
+  /** Rôle par défaut des arrivants (pas le gérant) : il vaut pour ceux qui arrivent ensuite, pas pour ceux déjà là. */
+  setDefaultRole(role) {
+    if (!BASE_ROLES.has(role) && !this.customRoles.has(role)) throw new SessionError(ERROR_CODES.ROLE_NOT_FOUND, 'Ce rôle n\'existe plus.');
+    this.defaultRole = role;
   }
 
   /** Crée un rôle personnalisé (id null) ou le modifie : ce qu'il permet change aussitôt pour ceux qui l'ont. */
@@ -265,6 +272,8 @@ class Session {
     for (const [hash, role] of this.#roles) {
       if (!exists(role)) this.#roles.delete(hash);
     }
+    // Rôle par défaut supprimé : les arrivants redeviennent joueurs
+    if (!exists(this.defaultRole)) this.defaultRole = ROLES.MEMBER;
   }
 
   /**
@@ -362,12 +371,14 @@ class Session {
    * Les canaux gardent les identifiants du fichier : ce sont les mêmes canaux qu'au lancement précédent.
    * @param {{ name?: string | null, settings?: object, customRoles?: { id: string, name: string, permissions: string[] }[], channels: { id: string, name: string, hears: string[], broadcast: boolean, priority?: boolean }[] }} template
    */
-  applyTemplate({ channels, name = null, settings = {}, customRoles }) {
+  applyTemplate({ channels, name = null, settings = {}, customRoles, defaultRole }) {
     this.updateSettings({ name, settings });
     if (customRoles) {
       this.customRoles = new Map(customRoles.map((role) => [role.id, role]));
       this.#forgetMissingRoles();
     }
+    // Absent d'un ancien modèle : la session garde le sien ; un rôle qui n'existe pas est ignoré
+    if (defaultRole && (BASE_ROLES.has(defaultRole) || this.customRoles.has(defaultRole))) this.defaultRole = defaultRole;
     for (const { id, name } of channels) {
       if (this.channels.has(id)) throw new SessionError(ERROR_CODES.INVALID, `Modèle invalide : canal « ${id} » en double.`);
       this.createChannel(name, id);
@@ -397,6 +408,7 @@ class Session {
       locked: this.locked,
       settings: { ...this.settings },
       customRoles: [...this.customRoles.values()],
+      defaultRole: this.defaultRole,
       channels: [...this.channels.values()].map(({ id, name, hears, broadcast, priority }) => ({ id, name, hears: [...hears], broadcast, priority })),
       managerHash: this.#managerHash ?? null,
       managerNickname: this.#managerNickname,
@@ -407,8 +419,8 @@ class Session {
   }
 
   /** La session reprend là où elle en était, sans membres : le gérant reste absent jusqu'à son retour. */
-  restoreState({ name, locked, settings, customRoles, channels, managerHash, managerNickname, roles, lastChannels = {} }) {
-    this.applyTemplate({ name, settings, customRoles, channels });
+  restoreState({ name, locked, settings, customRoles, defaultRole, channels, managerHash, managerNickname, roles, lastChannels = {} }) {
+    this.applyTemplate({ name, settings, customRoles, defaultRole, channels });
     this.locked = locked;
     this.#managerHash = managerHash;
     this.#managerNickname = managerNickname;
@@ -635,6 +647,7 @@ class Session {
       locked: this.locked,
       settings: { ...this.settings },
       customRoles: [...this.customRoles.values()],
+      defaultRole: this.defaultRole,
       managerId: this.managerId,
       // Pseudo du gérant quand il est parti (il reprendra sa place à son retour), sinon null
       absentManager: this.managerId === null ? this.#managerNickname : null,

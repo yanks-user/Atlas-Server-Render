@@ -429,6 +429,7 @@ function createSignalingServer({
       case MESSAGE_TYPES.SET_ROLE: session.setRole(message.memberId, message.role); break;
       case MESSAGE_TYPES.SAVE_ROLE: session.saveCustomRole(message); break;
       case MESSAGE_TYPES.DELETE_ROLE: session.deleteCustomRole(message.id); break;
+      case MESSAGE_TYPES.SET_DEFAULT_ROLE: session.setDefaultRole(message.role); break;
       case MESSAGE_TYPES.SET_SESSION_SETTINGS: session.updateSettings(message); break;
       case MESSAGE_TYPES.KICK_MEMBER: {
         const target = clientsById.get(message.memberId);
