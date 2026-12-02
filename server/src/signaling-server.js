@@ -20,6 +20,12 @@ const LIMITS = Object.freeze({
   // Au-delà : connexion coupée par ws (protection mémoire)
   maxPayloadBytes: 128 * 1024,
   messagesPerSecond: 10,
+  // Contre un flot de connexions : chaque vérification du mot de passe (scrypt) coûte cher, volontairement.
+  // Large pour une soirée en réseau local derrière une seule adresse (une session compte 24 membres au plus)
+  maxConnectionsPerIp: 50,
+  // Vérifications du mot de passe en cours en même temps : par adresse, et pour tout le serveur
+  maxPendingAuthPerIp: 10,
+  maxPendingAuth: 100,
   authTimeoutMs: 5000,
   // Délai maximal pour livrer un message auth_error avant de détruire le socket
   authErrorFlushMs: 1000,
@@ -635,6 +641,11 @@ function createSignalingServer({
    * se reconnecte pendant la saisie d'un nouveau pseudo, chaque essai ne doit pas le réserver.
    */
   async function authenticate(socket, ip, raw) {
+    // Bloquée pendant que d'autres connexions de la même adresse essayaient : pas de calcul scrypt de plus
+    if (authGuard.isBanned(ip)) {
+      rejectAuth(socket, ERROR_CODES.TOO_MANY_ATTEMPTS, 'Trop de tentatives erronées : réessayez dans une minute.');
+      return null;
+    }
     const { message } = raw.length <= config.maxMessageBytes ? parseMessage(raw.toString()) : {};
     const valid = message?.type === MESSAGE_TYPES.AUTH && await verifyPassword(message.password, passwordHash);
     // Le client a pu se déconnecter pendant la vérification
@@ -669,6 +680,16 @@ function createSignalingServer({
     return forwarded || request.socket.remoteAddress;
   }
 
+  // Connexions ouvertes et vérifications du mot de passe en cours, par adresse (voir LIMITS)
+  const connectionsByIp = new Map();
+  const pendingAuthByIp = new Map();
+  let pendingAuth = 0;
+  const adjust = (map, ip, delta) => {
+    const next = (map.get(ip) ?? 0) + delta;
+    if (next > 0) map.set(ip, next);
+    else map.delete(ip);
+  };
+
   wss.on('connection', (socket, request) => {
     const ip = clientAddress(request);
     if (authGuard.isBanned(ip)) {
@@ -676,6 +697,14 @@ function createSignalingServer({
       rejectAuth(socket, ERROR_CODES.TOO_MANY_ATTEMPTS, 'Trop de tentatives erronées : réessayez dans une minute.');
       return;
     }
+    // Trop de connexions depuis cette adresse : refusée avant tout calcul
+    if ((connectionsByIp.get(ip) ?? 0) >= config.maxConnectionsPerIp) {
+      logger.warn(`[!] connexion refusée (${ip}) : plus de ${config.maxConnectionsPerIp} connexions ouvertes depuis cette adresse`);
+      rejectAuth(socket, ERROR_CODES.TOO_MANY_ATTEMPTS, 'Trop de connexions depuis cette adresse : réessayez dans une minute.');
+      return;
+    }
+    adjust(connectionsByIp, ip, 1);
+    socket.once('close', () => adjust(connectionsByIp, ip, -1));
 
     let client = null;
     let authStarted = false;
@@ -695,7 +724,19 @@ function createSignalingServer({
       if (authStarted) return;
       authStarted = true;
       clearTimeout(authTimer);
-      client = await authenticate(socket, ip, raw);
+      // Trop de vérifications du mot de passe en cours (cette adresse, ou tout le serveur) : coupée sans calcul scrypt
+      if (pendingAuth >= config.maxPendingAuth || (pendingAuthByIp.get(ip) ?? 0) >= config.maxPendingAuthPerIp) {
+        socket.terminate();
+        return;
+      }
+      pendingAuth += 1;
+      adjust(pendingAuthByIp, ip, 1);
+      try {
+        client = await authenticate(socket, ip, raw);
+      } finally {
+        pendingAuth -= 1;
+        adjust(pendingAuthByIp, ip, -1);
+      }
     });
 
     socket.on('close', (code) => {
