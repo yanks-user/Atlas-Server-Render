@@ -89,6 +89,33 @@ class SessionStore {
     if (this.#entries.delete(code)) this.#scheduleWrite();
   }
 
+  /**
+   * Ce qui revenait à l'ancienne empreinte (gérant, rôle, dernier canal) passe à la nouvelle, dans toutes les sessions gardées
+   * (voir signaling-server.js, migrateIdentity). Un rôle ou un canal déjà retenu pour la nouvelle empreinte est gardé.
+   */
+  transferOwner(fromHash, toHash) {
+    let changed = false;
+    for (const entry of this.#entries.values()) {
+      const { state } = entry;
+      let touched = false;
+      if (state.managerHash === fromHash) {
+        state.managerHash = toHash;
+        touched = true;
+      }
+      for (const key of ['roles', 'lastChannels']) {
+        const map = state[key];
+        if (!map || !Object.hasOwn(map, fromHash)) continue;
+        if (!Object.hasOwn(map, toHash)) map[toHash] = map[fromHash];
+        delete map[fromHash];
+        touched = true;
+      }
+      if (!touched) continue;
+      entry.json = JSON.stringify(state);
+      changed = true;
+    }
+    if (changed) this.#scheduleWrite();
+  }
+
   /** Écrit tout de suite ce qui attend (arrêt du serveur). */
   flush() {
     if (this.#saveTimer === null) return;

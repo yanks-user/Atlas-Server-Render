@@ -66,6 +66,19 @@ class CodeRegistry {
     this.#save();
   }
 
+  /** Les codes de l'ancien jeton passent au nouveau (voir signaling-server.js, migrateIdentity). Retourne leur nombre. */
+  transferOwner(fromToken, toToken) {
+    const toHash = hashToken(toToken);
+    let moved = 0;
+    for (const entry of this.#entries.values()) {
+      if (!tokenMatches(fromToken, entry.tokenHash)) continue;
+      entry.tokenHash = toHash;
+      moved += 1;
+    }
+    if (moved > 0) this.#save();
+    return moved;
+  }
+
   #save() {
     if (this.#filePath) writeReservations(this.#filePath, COLLECTION, this.#entries, this.#logger);
   }

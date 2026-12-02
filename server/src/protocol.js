@@ -4,7 +4,7 @@ const { parseVersion } = require('./version');
 
 const MESSAGE_TYPES = Object.freeze({
   // Client -> serveur
-  AUTH: 'auth',                     // { password, resumeToken?, identityToken, nickname?, clientVersion? }  obligatoirement le premier message
+  AUTH: 'auth',                     // { password, resumeToken?, identityToken, nextIdentityToken?, nickname?, clientVersion? }  obligatoirement le premier message
   // Devient gérant ; template : canaux et règles à recréer ; code : celui de la session relancée, s'il est disponible ;
   // resume : retrouver la session telle qu'elle était si le serveur l'a gardée (template ne sert alors qu'à défaut)
   CREATE_SESSION: 'create-session', // { nickname, template?, code?, resume? }
@@ -301,7 +301,7 @@ const CHANNEL_NAME_ERROR = `Nom de canal invalide (${CHANNEL_NAME_LENGTH.min} à
 
 /** Champs attendus pour chaque type : retourne le message nettoyé, ou un texte d'erreur. */
 const PARSERS = {
-  [MESSAGE_TYPES.AUTH]: ({ password, resumeToken, identityToken, nickname, clientVersion }) => {
+  [MESSAGE_TYPES.AUTH]: ({ password, resumeToken, identityToken, nextIdentityToken, nickname, clientVersion }) => {
     if (typeof password !== 'string' || password.length > MAX_PASSWORD_LENGTH) return 'Mot de passe manquant.';
     const token = typeof resumeToken === 'string' && resumeToken.length <= MAX_TOKEN_LENGTH ? resumeToken : null;
     return {
@@ -311,6 +311,9 @@ const PARSERS = {
       clientVersion: typeof clientVersion === 'string' && parseVersion(clientVersion) ? clientVersion.trim().slice(0, MAX_VERSION_LENGTH) : null,
       // Jeton invalide ou absent (ancienne version) : refus au moment d'utiliser un pseudo
       identityToken: typeof identityToken === 'string' && IDENTITY_TOKEN_PATTERN.test(identityToken) ? identityToken.toLowerCase() : null,
+      // Depuis la 1.19.1, chaque serveur reçoit un jeton propre. Présent seulement pour un serveur que l'application connaissait
+      // déjà : identityToken est alors l'ancien jeton commun, dont les réservations passent à celui-ci (voir signaling-server.js)
+      nextIdentityToken: typeof nextIdentityToken === 'string' && IDENTITY_TOKEN_PATTERN.test(nextIdentityToken) ? nextIdentityToken.toLowerCase() : null,
       // Pseudo facultatif : pas encore saisi au premier lancement, ou en cours de saisie
       nickname: cleanText(nickname, NICKNAME_LENGTH),
     };

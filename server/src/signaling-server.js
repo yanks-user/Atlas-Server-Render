@@ -7,6 +7,7 @@ const { verifyPassword } = require('./password');
 const { NicknameRegistry } = require('./nickname-registry');
 const { CodeRegistry } = require('./code-registry');
 const { SessionStore } = require('./session-store');
+const { hashToken } = require('./reservation-file');
 const { VERSION, MIN_CLIENT_VERSION } = require('./version');
 
 // Code de fermeture WebSocket d'un départ volontaire (le client quitte, ce n'est pas une coupure)
@@ -557,8 +558,30 @@ function createSignalingServer({
   /* ---------- Connexions ---------- */
 
   /** « ready » : l'application y lit la version du serveur, pour prévenir si l'un des deux est en retard sur l'autre. */
-  function readyMessage(client, resumed) {
-    return { type: MESSAGE_TYPES.READY, clientId: client.id, resumeToken: client.token, resumed, serverVersion: VERSION, minClientVersion: MIN_CLIENT_VERSION };
+  /** identityMigrated : l'ancien jeton commun a été transféré au jeton propre à ce serveur, l'application ne l'enverra plus. */
+  function readyMessage(client, resumed, identityMigrated = false) {
+    return {
+      type: MESSAGE_TYPES.READY, clientId: client.id, resumeToken: client.token, resumed, serverVersion: VERSION, minClientVersion: MIN_CLIENT_VERSION,
+      ...(identityMigrated ? { identityMigrated: true } : {}),
+    };
+  }
+
+  /**
+   * Passage à un jeton propre à ce serveur (application 1.19.1 et suivantes). Jusqu'à la 1.19.0, l'application envoyait le même
+   * jeton à tous les serveurs : celui qui en gérait un pouvait s'en servir pour se faire passer pour ses joueurs ailleurs.
+   * L'application envoie l'ancien jeton seulement aux serveurs qui le connaissent déjà, avec le nouveau : tout ce qui lui était
+   * réservé ici (pseudos, codes de session, gérant et rôles des sessions) passe au nouveau. L'ancien ne correspond ensuite plus
+   * à rien sur ce serveur.
+   */
+  function migrateIdentity(fromToken, toToken) {
+    const pseudos = nicknames.transferOwner(fromToken, toToken);
+    const reservedCodes = codes.transferOwner(fromToken, toToken);
+    sessions.transferOwner(hashToken(fromToken), hashToken(toToken));
+    for (const session of registry.all()) session.transferIdentity(fromToken, toToken);
+    for (const client of clientsById.values()) {
+      if (client.identityToken === fromToken) client.identityToken = toToken;
+    }
+    if (pseudos || reservedCodes) logger.info(`[~] identité propre à ce serveur : ${pseudos} pseudo(s) et ${reservedCodes} code(s) transférés`);
   }
 
   function createClient(socket, ip, identityToken, version = null) {
@@ -600,14 +623,14 @@ function createSignalingServer({
   }
 
   /** Reprise après coupure : même identifiant, même session, même canal, sans annonce de départ. */
-  function resumeClient(client, socket) {
+  function resumeClient(client, socket, identityMigrated = false) {
     clearTimeout(client.graceTimer);
     client.graceTimer = null;
     client.socket?.terminate();
     client.socket = socket;
     client.lastState = null;
     client.lastRouting = null;
-    send(client, readyMessage(client, true));
+    send(client, readyMessage(client, true, identityMigrated));
     for (const message of client.pending.splice(0)) sendRaw(client, message);
     if (client.session) {
       client.session.setConnected(client.id, true);
@@ -657,20 +680,25 @@ function createSignalingServer({
     }
     authGuard.recordSuccess(ip);
 
+    // Ancien jeton commun et nouveau jeton propre à ce serveur : le second remplace le premier
+    const migrated = Boolean(message.identityToken && message.nextIdentityToken);
+    if (migrated && message.identityToken !== message.nextIdentityToken) migrateIdentity(message.identityToken, message.nextIdentityToken);
+    const identityToken = migrated ? message.nextIdentityToken : message.identityToken;
+
     const previous = message.resumeToken && clientsByToken.get(message.resumeToken);
     if (previous) {
-      resumeClient(previous, socket);
+      resumeClient(previous, socket, migrated);
       return previous;
     }
 
-    if (message.nickname && nicknames.isReservedByOther(message.nickname, message.identityToken)) {
+    if (message.nickname && nicknames.isReservedByOther(message.nickname, identityToken)) {
       logger.warn(`[!] connexion refusée (${ip}) : pseudo « ${message.nickname} » réservé par un autre joueur`);
       rejectConnection(socket, nameError(message.nickname));
       return null;
     }
 
-    const client = createClient(socket, ip, message.identityToken, message.clientVersion);
-    send(client, readyMessage(client, false));
+    const client = createClient(socket, ip, identityToken, message.clientVersion);
+    send(client, readyMessage(client, false, migrated));
     return client;
   }
 

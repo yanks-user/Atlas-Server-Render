@@ -128,6 +128,26 @@ class Session {
     return this.managerId === memberId;
   }
 
+  /**
+   * Ce qui revenait à l'ancien jeton passe au nouveau : gérant, rôle, dernier canal, et le joueur lui-même s'il est là
+   * (voir signaling-server.js, migrateIdentity). Un rôle ou un canal déjà retenu pour le nouveau jeton est gardé.
+   */
+  transferIdentity(fromToken, toToken) {
+    const fromHash = hashToken(fromToken);
+    const toHash = hashToken(toToken);
+    if (this.#managerHash === fromHash) this.#managerHash = toHash;
+    for (const map of [this.#roles, this.#lastChannels]) {
+      if (!map.has(fromHash)) continue;
+      if (!map.has(toHash)) map.set(toHash, map.get(fromHash));
+      map.delete(fromHash);
+    }
+    for (const member of this.members.values()) {
+      if (member.identityHash !== fromHash) continue;
+      member.identityHash = toHash;
+      member.identityToken = toToken;
+    }
+  }
+
   /** Ce jeton d'identité est-il celui du gérant, présent ou parti ? */
   isManagerIdentity(identityToken) {
     return Boolean(identityToken) && hashToken(identityToken) === this.#managerHash;
@@ -732,6 +752,11 @@ class SessionRegistry {
 
   get(code) {
     return this.#sessions.get(code) ?? null;
+  }
+
+  /** Toutes les sessions en cours. */
+  all() {
+    return [...this.#sessions.values()];
   }
 
   /** La session passe à un nouveau code ; l'ancien ne permet plus de la rejoindre. */
