@@ -2,12 +2,14 @@ const { createHash, timingSafeEqual } = require('crypto');
 const { MESSAGE_TYPES, ERROR_CODES } = require('./protocol');
 const { AuthGuard } = require('./security');
 const { SessionError } = require('./session');
-const { VERSION } = require('./version');
+const { VERSION, compareVersions } = require('./version');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Mauvaises clés : 5 essais en 10 minutes, puis 15 minutes de blocage pour cette adresse (le jeu, lui, reste ouvert)
 const ADMIN_GUARD = Object.freeze({ maxFailures: 5, windowMs: 10 * 60 * 1000, banMs: 15 * 60 * 1000 });
 const RESTART_DELAY_MS = 500;
+// Une mise à jour demandée à Render dure quelques minutes : pas de seconde demande pendant ce temps
+const DEPLOY_COOLDOWN_MS = 3 * 60 * 1000;
 
 const sha256 = (text) => createHash('sha256').update(text).digest();
 
@@ -26,14 +28,16 @@ const sha256 = (text) => createHash('sha256').update(text).digest();
  * @param {import('./log-buffer').LogBuffer} deps.logBuffer
  * @param {import('./remote-storage').UpstashStorage|null} deps.storage
  * @param {object} deps.hosting { provider, commit } (voir index.js)
+ * @param {object} deps.updates { state(), check(), deploy | null } : dernière version publiée, déploiement Render (voir index.js)
  * @param {object} deps.server { clientsById, registry, sessions, codes, nicknames, send, label, kick, closeSession, announce, announcement, restart }
  */
-function createAdmin({ adminKeyHash, logBuffer, storage, logger, hosting = {}, server }) {
+function createAdmin({ adminKeyHash, logBuffer, storage, logger, hosting = {}, updates = null, server }) {
   const guard = new AuthGuard(ADMIN_GUARD);
   const expected = adminKeyHash ? Buffer.from(adminKeyHash, 'hex') : null;
   /** Connexions qui ont donné la clé : elles reçoivent le journal en direct */
   const admins = new Set();
   const startedAt = Date.now() - Math.round(process.uptime() * 1000);
+  let deployRequestedAt = 0;
 
   const { send, label } = server;
   const done = (client, request, message) => send(client, { type: MESSAGE_TYPES.ADMIN_DONE, request, message });
@@ -77,17 +81,23 @@ function createAdmin({ adminKeyHash, logBuffer, storage, logger, hosting = {}, s
 
   /* ---------- État ---------- */
 
+  // Jamais l'adresse IP des joueurs : le panneau n'en a pas besoin (l'expulsion passe par l'identité du joueur)
   function clientInfo(client) {
     return {
       id: client.id,
       nickname: client.nickname,
-      ip: client.ip,
       version: client.version,
       sessionCode: client.session?.code ?? null,
       connected: Boolean(client.socket),
       connectedAt: client.connectedAt,
       admin: client.admin === true,
     };
+  }
+
+  /** Dernière version publiée (vérifiée au démarrage puis chaque jour) et possibilité de mettre à jour d'ici. */
+  function updateInfo() {
+    const state = updates?.state() ?? { enabled: false, latest: null, checkedAt: null, error: null };
+    return { ...state, current: VERSION, canDeploy: Boolean(updates?.deploy), deployRequestedAt: deployRequestedAt || null };
   }
 
   async function status() {
@@ -103,7 +113,7 @@ function createAdmin({ adminKeyHash, logBuffer, storage, logger, hosting = {}, s
         channels: snapshot.channels.map(({ id, name }) => ({ id, name })),
         members: snapshot.members.map(({ id, nickname, channelId, connected, role }) => {
           const client = clientsById.get(id);
-          return { id, nickname, channelId, connected, role, ip: client?.ip ?? null, version: client?.version ?? null };
+          return { id, nickname, channelId, connected, role, version: client?.version ?? null };
         }),
       };
     });
@@ -127,6 +137,7 @@ function createAdmin({ adminKeyHash, logBuffer, storage, logger, hosting = {}, s
         ? { enabled: true, host: storage.host, prefix: storage.prefix, ...storage.status(), ...(await storage.ping()) }
         : { enabled: false },
       announcement: server.announcement(),
+      update: updateInfo(),
       sessions,
       clients: [...clientsById.values()].map(clientInfo),
     };
@@ -259,6 +270,42 @@ function createAdmin({ adminKeyHash, logBuffer, storage, logger, hosting = {}, s
     setTimeout(() => server.restart(), RESTART_DELAY_MS);
   }
 
+  async function checkUpdate(client) {
+    const state = updates ? await updates.check() : null;
+    if (!state?.enabled) {
+      done(client, MESSAGE_TYPES.ADMIN_UPDATE_CHECK, 'Recherche de mises à jour désactivée sur ce serveur (UPDATE_CHECK=off).');
+      return;
+    }
+    if (state.error) {
+      done(client, MESSAGE_TYPES.ADMIN_UPDATE_CHECK, `Vérification impossible pour le moment (${state.error}).`);
+      return;
+    }
+    done(client, MESSAGE_TYPES.ADMIN_UPDATE_CHECK, compareVersions(state.latest, VERSION) > 0
+      ? `Version ${state.latest} disponible (ce serveur est en ${VERSION}).`
+      : `Serveur à jour (version ${VERSION}).`);
+  }
+
+  async function deploy(client) {
+    if (!updates?.deploy) {
+      throw fail(ERROR_CODES.DEPLOY_UNAVAILABLE, 'Mise à jour depuis le panneau indisponible : ajoutez RENDER_DEPLOY_HOOK_URL dans Render (voir l\'aide).');
+    }
+    const since = Date.now() - deployRequestedAt;
+    if (since < DEPLOY_COOLDOWN_MS) {
+      const ago = since < 60000 ? 'moins d\'une minute' : `${Math.round(since / 60000)} min`;
+      throw fail(ERROR_CODES.DEPLOY_UNAVAILABLE, `Mise à jour déjà demandée il y a ${ago} : Render la construit.`);
+    }
+    logger.info(`[admin] mise à jour demandée à Render par ${who(client)}`);
+    try {
+      await updates.deploy();
+    } catch (err) {
+      logger.warn(`[!] [admin] mise à jour refusée : ${err.message}`);
+      throw fail(ERROR_CODES.DEPLOY_FAILED, `${err.message}. Vérifiez RENDER_DEPLOY_HOOK_URL dans Render.`);
+    }
+    deployRequestedAt = Date.now();
+    logger.info('[admin] Render construit la dernière version du serveur : il remplacera celui-ci dans quelques minutes.');
+    done(client, MESSAGE_TYPES.ADMIN_DEPLOY, 'Mise à jour lancée : Render construit la dernière version (quelques minutes), puis remplace le serveur. Les joueurs seront coupés quelques secondes, puis se reconnecteront seuls.');
+  }
+
   /** Une commande admin (voir ADMIN_TYPES) : la clé d'abord, sinon refus. */
   async function handle(client, message) {
     if (message.type === MESSAGE_TYPES.ADMIN_AUTH) {
@@ -277,6 +324,8 @@ function createAdmin({ adminKeyHash, logBuffer, storage, logger, hosting = {}, s
       case MESSAGE_TYPES.ADMIN_CLOSE_SESSION: closeSession(client, message); return;
       case MESSAGE_TYPES.ADMIN_ANNOUNCE: announce(client, message); return;
       case MESSAGE_TYPES.ADMIN_RESTART: restart(client); return;
+      case MESSAGE_TYPES.ADMIN_UPDATE_CHECK: await checkUpdate(client); return;
+      case MESSAGE_TYPES.ADMIN_DEPLOY: await deploy(client); return;
       default:
     }
   }

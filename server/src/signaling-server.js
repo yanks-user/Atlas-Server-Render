@@ -68,7 +68,7 @@ function createSignalingServer({
   server, port, host, passwordHash, logger = console, limits = {}, nicknames = new NicknameRegistry(), codes = new CodeRegistry(), sessions = new SessionStore(), trustProxy = false,
   // Panneau d'administration (voir admin.js) : empreinte de ADMIN_SECRET_KEY (null : fermé), stockage Upstash, journal en mémoire,
   // hébergeur, et redémarrage (index.js : tout enregistrer, puis quitter pour que Render ou Docker relancent le serveur)
-  adminKeyHash = null, storage = null, logBuffer = new LogBuffer(), hosting = {}, onRestart = () => process.exit(0),
+  adminKeyHash = null, storage = null, logBuffer = new LogBuffer(), hosting = {}, updates = null, onRestart = () => process.exit(0),
 }) {
   const config = { ...LIMITS, ...limits };
   const authGuard = new AuthGuard();
@@ -87,7 +87,7 @@ function createSignalingServer({
   let announcement = null;
 
   const admin = createAdmin({
-    adminKeyHash, logBuffer, storage, logger, hosting,
+    adminKeyHash, logBuffer, storage, logger, hosting, updates,
     server: {
       clientsById, registry, sessions, codes, nicknames, send, label,
       kick: kickClient,
@@ -819,6 +819,8 @@ function createSignalingServer({
 
   wss.on('connection', (socket, request) => {
     const ip = clientAddress(request);
+    // Le panneau d'administration ne voit jamais l'adresse d'un joueur : elle est masquée dans son journal (voir log-buffer.js)
+    logBuffer.maskAddress(ip);
     if (authGuard.isBanned(ip)) {
       // Le mot de passe n'est même pas vérifié : le client ne doit pas l'effacer pour autant
       rejectAuth(socket, ERROR_CODES.TOO_MANY_ATTEMPTS, 'Trop de tentatives erronées : réessayez dans une minute.');

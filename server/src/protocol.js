@@ -65,6 +65,8 @@ const MESSAGE_TYPES = Object.freeze({
   ADMIN_CLOSE_SESSION: 'admin-close-session', // { code }  tous ses membres renvoyés à l'accueil (la session gardée reste)
   ADMIN_ANNOUNCE: 'admin-announce',         // { message | null }  bandeau chez tous les joueurs (null : retiré)
   ADMIN_RESTART: 'admin-restart',           // {}  enregistre tout puis quitte : Render ou Docker relancent le serveur
+  ADMIN_UPDATE_CHECK: 'admin-update-check', // {}  cherche tout de suite la dernière version publiée (réponse : admin-done)
+  ADMIN_DEPLOY: 'admin-deploy',             // {}  Render seulement (RENDER_DEPLOY_HOOK_URL) : construit et déploie la dernière version
   // Serveur -> client
   // serverVersion : version de ce serveur ; minClientVersion : application la plus ancienne qu'il accepte sans avertissement
   READY: 'ready',                   // { clientId, resumeToken, resumed, serverVersion, minClientVersion }
@@ -195,6 +197,8 @@ const ERROR_CODES = Object.freeze({
   CLIENT_NOT_FOUND: 'client-not-found',
   STORAGE_UNAVAILABLE: 'storage-unavailable',
   KEY_PROTECTED: 'key-protected',           // clé Upstash que ce serveur tient à jour : se gère par son contenu
+  DEPLOY_UNAVAILABLE: 'deploy-unavailable', // pas de RENDER_DEPLOY_HOOK_URL, ou mise à jour déjà demandée il y a peu
+  DEPLOY_FAILED: 'deploy-failed',           // Render n'a pas accepté la demande
 });
 
 // Événements WebRTC relayés d'un pair à un autre, uniquement entre pairs autorisés
@@ -232,6 +236,8 @@ const ADMIN_TYPES = new Set([
   MESSAGE_TYPES.ADMIN_CLOSE_SESSION,
   MESSAGE_TYPES.ADMIN_ANNOUNCE,
   MESSAGE_TYPES.ADMIN_RESTART,
+  MESSAGE_TYPES.ADMIN_UPDATE_CHECK,
+  MESSAGE_TYPES.ADMIN_DEPLOY,
 ]);
 const ADMIN_KEY_MAX_LENGTH = 256;
 const ADMIN_KICK_MINUTES = new Set([5, 60, 1440]);
@@ -356,6 +362,8 @@ const PARSERS = {
   [MESSAGE_TYPES.ADMIN_STATUS]: noFields,
   [MESSAGE_TYPES.ADMIN_STORAGE]: noFields,
   [MESSAGE_TYPES.ADMIN_RESTART]: noFields,
+  [MESSAGE_TYPES.ADMIN_UPDATE_CHECK]: noFields,
+  [MESSAGE_TYPES.ADMIN_DEPLOY]: noFields,
   [MESSAGE_TYPES.ADMIN_DELETE_KEY]: ({ key }) => (
     typeof key === 'string' && key.length > 0 && key.length <= STORAGE_KEY_MAX_LENGTH && !/\p{C}/u.test(key) ? { key } : 'Clé Upstash invalide.'),
   [MESSAGE_TYPES.ADMIN_DELETE_SAVED]: ({ code }) => (typeof code === 'string' && CODE_PATTERN.test(code) ? { code } : 'Code de session invalide.'),

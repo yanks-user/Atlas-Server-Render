@@ -118,6 +118,29 @@ function readAdminKey(notices) {
   return createHash('sha256').update(key).digest('hex');
 }
 
+/**
+ * RENDER_DEPLOY_HOOK_URL (facultative, Render seulement) : l'adresse « Deploy Hook » du service (Settings > Deploy Hook).
+ * Le panneau d'administration s'en sert pour lancer une mise à jour. Elle contient une clé : comme ADMIN_SECRET_KEY, elle
+ * est retirée de l'environnement du processus. Seule une adresse https://api.render.com/deploy/… est acceptée.
+ */
+function readDeployHook(notices) {
+  const value = process.env.RENDER_DEPLOY_HOOK_URL;
+  delete process.env.RENDER_DEPLOY_HOOK_URL;
+  if (value === undefined || value.trim() === '') return null;
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    url = null;
+  }
+  if (!url || url.protocol !== 'https:' || url.hostname !== 'api.render.com' || !url.pathname.startsWith('/deploy/')) {
+    notices.push('[!] RENDER_DEPLOY_HOOK_URL ignorée : collez l\'adresse « Deploy Hook » de Render (https://api.render.com/deploy/…).');
+    return null;
+  }
+  notices.push('Mise à jour depuis le panneau d\'administration : active (RENDER_DEPLOY_HOOK_URL).');
+  return url.href;
+}
+
 async function loadServerConfig() {
   const notices = [];
   let fileConfig = readConfigFile();
@@ -183,6 +206,7 @@ async function loadServerConfig() {
     sessionsPath: path.join(CONFIG_DIR, 'sessions.json'),
     remoteStorage: readRemoteStorage(),
     adminKeyHash: readAdminKey(notices),
+    deployHookUrl: readDeployHook(notices),
     onRender,
     notices,
   };

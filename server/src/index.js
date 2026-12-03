@@ -18,7 +18,7 @@ const { NicknameRegistry } = require('./nickname-registry');
 const { CodeRegistry } = require('./code-registry');
 const { SessionStore } = require('./session-store');
 const { VERSION } = require('./version');
-const { startUpdateCheck } = require('./update-check');
+const { startUpdateCheck, triggerDeploy } = require('./update-check');
 const { UpstashStorage } = require('./remote-storage');
 
 const logger = {
@@ -89,6 +89,16 @@ async function main() {
       provider: config.onRender ? 'Render' : (fs.existsSync('/.dockerenv') ? 'Docker' : 'Node.js'),
       commit: process.env.RENDER_GIT_COMMIT?.slice(0, 7) ?? null,
     },
+    // Mise à jour vue du panneau : dernière version publiée, et sur Render le déploiement par son « Deploy Hook »
+    updates: {
+      state: () => updateCheck?.state() ?? { enabled: true, latest: null, checkedAt: null, error: null },
+      check: async () => {
+        if (!updateCheck) return null;
+        await updateCheck.run();
+        return updateCheck.state();
+      },
+      deploy: config.deployHookUrl ? () => triggerDeploy(config.deployHookUrl) : null,
+    },
     // Redémarrage demandé depuis le panneau d'administration : même arrêt propre que SIGTERM. Render et Docker
     // (restart: unless-stopped) relancent le serveur ; lancé à la main (demarrer-serveur.cmd), il reste arrêté
     onRestart: () => shutdown('Redémarrage demandé par l\'administrateur…'),
@@ -106,6 +116,11 @@ async function main() {
     logger.info(`Serveur de sessions en écoute sur ${scheme}://${config.host}:${config.port}`);
     if (config.tls) {
       logger.info(`Empreinte du certificat (à saisir dans Paramètres) : ${config.tls.fingerprint}`);
+    } else if (config.onRender) {
+      // Normal sur Render : son proxy chiffre (wss://) puis transmet au service à l'intérieur de son réseau
+      logger.info('Chiffrement assuré par Render : les joueurs se connectent en wss://, Render transmet ensuite au serveur (TLS du serveur désactivé, c\'est normal).');
+    } else if (config.trustProxy) {
+      logger.info('TLS désactivé : le chiffrement est laissé au reverse proxy (TRUST_PROXY=true). Donnez aux joueurs son adresse en wss://.');
     } else {
       logger.warn('TLS désactivé : le mot de passe circule en clair. À réserver à un réseau de confiance ou à un reverse proxy qui chiffre.');
     }

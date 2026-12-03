@@ -35,3 +35,7 @@ services:
       # Clé du panneau d'administration dans l'application (16 caractères minimum). Laissez-la vide pour garder le panneau fermé.
       - key: ADMIN_SECRET_KEY
         sync: false
+      # Facultative : l'adresse « Deploy Hook » du service (Settings > Deploy Hook). Le bouton « Mettre à jour » du panneau
+      # d'administration s'en sert. Elle contient une clé : ne la partagez pas.
+      - key: RENDER_DEPLOY_HOOK_URL
+        sync: false
