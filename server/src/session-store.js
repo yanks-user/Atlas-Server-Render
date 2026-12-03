@@ -89,6 +89,25 @@ class SessionStore {
     if (this.#entries.delete(code)) this.#scheduleWrite();
   }
 
+  /** Panneau d'administration : une ligne par session gardée, sans les empreintes des jetons. */
+  list() {
+    return [...this.#entries].map(([code, { state, updatedAt }]) => ({
+      code,
+      updatedAt,
+      name: state.name ?? null,
+      managerNickname: state.managerNickname ?? null,
+      channelCount: Array.isArray(state.channels) ? state.channels.length : 0,
+    }));
+  }
+
+  /** Retire plusieurs sessions gardées en une seule écriture. Retourne le nombre retiré. */
+  removeMany(codes) {
+    let removed = 0;
+    for (const code of codes) if (this.#entries.delete(code)) removed += 1;
+    if (removed > 0) this.#scheduleWrite();
+    return removed;
+  }
+
   /**
    * Ce qui revenait à l'ancienne empreinte (gérant, rôle, dernier canal) passe à la nouvelle, dans toutes les sessions gardées
    * (voir signaling-server.js, migrateIdentity). Un rôle ou un canal déjà retenu pour la nouvelle empreinte est gardé.

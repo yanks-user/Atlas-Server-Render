@@ -1,6 +1,6 @@
 const { randomUUID, randomBytes } = require('crypto');
 const { WebSocketServer, WebSocket } = require('ws');
-const { MESSAGE_TYPES, ERROR_CODES, RELAYED_TYPES, COMMAND_PERMISSIONS, MANAGER_TYPES, parseMessage } = require('./protocol');
+const { MESSAGE_TYPES, ERROR_CODES, RELAYED_TYPES, COMMAND_PERMISSIONS, MANAGER_TYPES, ADMIN_TYPES, parseMessage } = require('./protocol');
 const { SessionRegistry, SessionError, NO_MUTES } = require('./session');
 const { RateLimiter, AuthGuard } = require('./security');
 const { verifyPassword } = require('./password');
@@ -8,6 +8,8 @@ const { NicknameRegistry } = require('./nickname-registry');
 const { CodeRegistry } = require('./code-registry');
 const { SessionStore } = require('./session-store');
 const { hashToken } = require('./reservation-file');
+const { createAdmin } = require('./admin');
+const { LogBuffer } = require('./log-buffer');
 const { VERSION, MIN_CLIENT_VERSION } = require('./version');
 
 // Code de fermeture WebSocket d'un départ volontaire (le client quitte, ce n'est pas une coupure)
@@ -64,6 +66,9 @@ const LIMITS = Object.freeze({
  */
 function createSignalingServer({
   server, port, host, passwordHash, logger = console, limits = {}, nicknames = new NicknameRegistry(), codes = new CodeRegistry(), sessions = new SessionStore(), trustProxy = false,
+  // Panneau d'administration (voir admin.js) : empreinte de ADMIN_SECRET_KEY (null : fermé), stockage Upstash, journal en mémoire,
+  // hébergeur, et redémarrage (index.js : tout enregistrer, puis quitter pour que Render ou Docker relancent le serveur)
+  adminKeyHash = null, storage = null, logBuffer = new LogBuffer(), hosting = {}, onRestart = () => process.exit(0),
 }) {
   const config = { ...LIMITS, ...limits };
   const authGuard = new AuthGuard();
@@ -76,6 +81,22 @@ function createSignalingServer({
   const clientsByToken = new Map();
   /** @type {Map<string, object>} identifiant -> client */
   const clientsById = new Map();
+  /** @type {Map<string, number>} joueurs expulsés par l'administrateur : « id:<empreinte> » ou « ip:<adresse> » -> fin du blocage (ms) */
+  const kickedUntil = new Map();
+  /** Bandeau de l'administrateur, montré à tous et à chaque connexion : { message, at } ou null */
+  let announcement = null;
+
+  const admin = createAdmin({
+    adminKeyHash, logBuffer, storage, logger, hosting,
+    server: {
+      clientsById, registry, sessions, codes, nicknames, send, label,
+      kick: kickClient,
+      closeSession: closeSessionByAdmin,
+      announce: setAnnouncement,
+      announcement: () => announcement,
+      restart: onRestart,
+    },
+  });
 
   const wss = server
     ? new WebSocketServer({ server, maxPayload: config.maxPayloadBytes })
@@ -306,8 +327,8 @@ function createSignalingServer({
     const { session } = client;
     if (!session) return;
     stopSpeaking(client);
-    // Exclu : il ne revient pas d'office dans son canal
-    session.removeMember(client.id, { rememberChannel: reason !== 'kicked' });
+    // Exclu (par le gérant ou par l'administrateur du serveur) : il ne revient pas d'office dans son canal
+    session.removeMember(client.id, { rememberChannel: reason !== 'kicked' && reason !== 'kicked-by-admin' });
     Object.assign(client, { session: null, routing: null, lastState: null, lastRouting: null });
     if (reason) send(client, { type: MESSAGE_TYPES.SESSION_ENDED, reason, code: session.code }, { buffered: true });
 
@@ -517,6 +538,14 @@ function createSignalingServer({
   }
 
   function dispatch(client, message) {
+    // Panneau d'administration : admin.js vérifie la clé avant toute autre commande
+    if (ADMIN_TYPES.has(message.type)) {
+      admin.handle(client, message).catch((err) => {
+        if (err instanceof SessionError) sendError(client, message.type, err.code, err.message);
+        else logger.warn(`[!] admin : ${err.message}`);
+      });
+      return;
+    }
     switch (message.type) {
       case MESSAGE_TYPES.PING: send(client, { type: MESSAGE_TYPES.PONG }); return;
       case MESSAGE_TYPES.AUTH: return; // déjà authentifié
@@ -607,6 +636,9 @@ function createSignalingServer({
       speaking: new Map(), // cible -> identifiants prévenus
       limiter: new RateLimiter(config.messagesPerSecond),
       droppedMessages: 0,
+      connectedAt: Date.now(),
+      // Clé d'administration donnée sur cette connexion (voir admin.js)
+      admin: false,
     };
     clientsByToken.set(client.token, client);
     clientsById.set(client.id, client);
@@ -618,8 +650,67 @@ function createSignalingServer({
     client.graceTimer = null;
     if (client.session) logger.info(`[-] ${label(client)} parti de la session ${client.session.code}`);
     exitSession(client);
+    admin.forget(client);
     clientsByToken.delete(client.token);
     clientsById.delete(client.id);
+  }
+
+  /* ---------- Administration (voir admin.js) ---------- */
+
+  // Le jeton d'identité suffit : bloquer aussi l'adresse toucherait tout un foyer, ou un réseau d'entreprise. L'adresse ne sert que sans jeton
+  const kickKey = (identityToken, ip) => (identityToken ? `id:${hashToken(identityToken)}` : `ip:${ip}`);
+
+  /** Fin du blocage de ce joueur s'il a été expulsé (null : il ne l'est pas). */
+  function kickedFor(identityToken, ip) {
+    const until = kickedUntil.get(kickKey(identityToken, ip));
+    return until && until > Date.now() ? until : null;
+  }
+
+  /**
+   * Refus d'un joueur expulsé : code 'too-many-attempts' pour qu'une application ancienne garde son mot de passe (un autre code
+   * le lui ferait effacer) ; reason 'kicked' et until : l'application à jour explique et dit quand il pourra revenir.
+   */
+  function kickedMessage(until) {
+    const minutes = Math.max(1, Math.ceil((until - Date.now()) / 60000));
+    return {
+      type: MESSAGE_TYPES.AUTH_ERROR, code: ERROR_CODES.TOO_MANY_ATTEMPTS, reason: 'kicked', until,
+      message: `Vous avez été expulsé du serveur par son administrateur. Vous pourrez revenir dans ${minutes} minute${minutes > 1 ? 's' : ''}.`,
+    };
+  }
+
+  /** Expulsion : quitte sa session, perd sa connexion (sans reprise possible) et ne peut pas revenir avant `minutes`. */
+  function kickClient(client, minutes) {
+    const until = Date.now() + minutes * 60 * 1000;
+    kickedUntil.set(kickKey(client.identityToken, client.ip), until);
+    stopSpeaking(client);
+    exitSession(client, 'kicked-by-admin');
+    const { socket } = client;
+    client.socket = null;
+    endClient(client);
+    if (socket) rejectConnection(socket, kickedMessage(until));
+  }
+
+  /** Tous les membres renvoyés à l'accueil ; la session gardée reste (son gérant peut la relancer). Retourne leur nombre. */
+  function closeSessionByAdmin(session) {
+    const members = [...session.members.keys()].map((id) => clientsById.get(id)).filter(Boolean);
+    for (const member of members) exitSession(member, 'closed-by-admin');
+    // Membres déjà partis du serveur mais encore comptés : la session se ferme quand même
+    if (registry.get(session.code) === session) {
+      sessions.save(session.code, session.persistentState());
+      registry.delete(session.code);
+    }
+    return members.length;
+  }
+
+  function announcementMessage() {
+    return { type: MESSAGE_TYPES.SERVER_ANNOUNCEMENT, message: announcement?.message ?? null, at: announcement?.at ?? Date.now() };
+  }
+
+  /** Nouveau bandeau (null : retiré), envoyé tout de suite à tous les connectés. */
+  function setAnnouncement(message) {
+    announcement = message ? { message, at: Date.now() } : null;
+    const serialized = JSON.stringify(announcementMessage());
+    for (const client of clientsById.values()) sendRaw(client, serialized);
   }
 
   /** Reprise après coupure : même identifiant, même session, même canal, sans annonce de départ. */
@@ -631,6 +722,7 @@ function createSignalingServer({
     client.lastState = null;
     client.lastRouting = null;
     send(client, readyMessage(client, true, identityMigrated));
+    if (announcement) send(client, announcementMessage());
     for (const message of client.pending.splice(0)) sendRaw(client, message);
     if (client.session) {
       client.session.setConnected(client.id, true);
@@ -685,6 +777,12 @@ function createSignalingServer({
     if (migrated && message.identityToken !== message.nextIdentityToken) migrateIdentity(message.identityToken, message.nextIdentityToken);
     const identityToken = migrated ? message.nextIdentityToken : message.identityToken;
 
+    const kicked = kickedFor(identityToken, ip);
+    if (kicked) {
+      rejectConnection(socket, kickedMessage(kicked));
+      return null;
+    }
+
     const previous = message.resumeToken && clientsByToken.get(message.resumeToken);
     if (previous) {
       resumeClient(previous, socket, migrated);
@@ -699,6 +797,7 @@ function createSignalingServer({
 
     const client = createClient(socket, ip, identityToken, message.clientVersion);
     send(client, readyMessage(client, false, migrated));
+    if (announcement) send(client, announcementMessage());
     return client;
   }
 
@@ -772,6 +871,8 @@ function createSignalingServer({
       // Le client peut avoir été repris entre-temps par une nouvelle connexion
       if (!client || client.socket !== socket) return;
       client.socket = null;
+      // La clé d'administration ne vaut que pour cette connexion : une reprise devra la redonner
+      admin.forget(client);
       if (code === NORMAL_CLOSURE) {
         // Départ volontaire : la place est libérée tout de suite
         endClient(client);
@@ -806,6 +907,9 @@ function createSignalingServer({
       }
     }
     authGuard.prune();
+    admin.prune();
+    const now = Date.now();
+    for (const [key, until] of kickedUntil) if (until <= now) kickedUntil.delete(key);
   }, config.heartbeatIntervalMs);
 
   wss.on('close', () => clearInterval(heartbeat));

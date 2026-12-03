@@ -3,6 +3,13 @@
 const path = require('path');
 const env = require('dotenv').config({ path: path.join(__dirname, '..', 'config.env'), quiet: true });
 
+// Les 200 dernières lignes du journal, pour le panneau d'administration de l'application (voir admin.js) : recopiées dès le
+// début, sans rien changer à ce qu'affichent Render, Docker ou la fenêtre du serveur
+const { LogBuffer } = require('./log-buffer');
+const logBuffer = new LogBuffer(200);
+logBuffer.captureConsole();
+
+const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const { loadServerConfig } = require('./config');
@@ -75,6 +82,16 @@ async function main() {
 
   const server = createSignalingServer({
     server: httpServer, passwordHash: config.passwordHash, logger, limits: config.limits, nicknames, codes, sessions, trustProxy: config.trustProxy,
+    adminKeyHash: config.adminKeyHash,
+    storage,
+    logBuffer,
+    hosting: {
+      provider: config.onRender ? 'Render' : (fs.existsSync('/.dockerenv') ? 'Docker' : 'Node.js'),
+      commit: process.env.RENDER_GIT_COMMIT?.slice(0, 7) ?? null,
+    },
+    // Redémarrage demandé depuis le panneau d'administration : même arrêt propre que SIGTERM. Render et Docker
+    // (restart: unless-stopped) relancent le serveur ; lancé à la main (demarrer-serveur.cmd), il reste arrêté
+    onRestart: () => shutdown('Redémarrage demandé par l\'administrateur…'),
   });
 
   let updateCheck = null;
@@ -97,8 +114,11 @@ async function main() {
     updateCheck = startUpdateCheck({ logger });
   });
 
-  async function shutdown() {
-    logger.info('Arrêt du serveur…');
+  let stopping = false;
+  async function shutdown(reason = 'Arrêt du serveur…') {
+    if (stopping) return;
+    stopping = true;
+    logger.info(reason);
     updateCheck?.stop();
     await server.close();
     // Ce qui n'est pas encore parti chez Upstash part maintenant (5 secondes au plus : Render coupe le service peu après SIGTERM)

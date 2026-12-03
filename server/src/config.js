@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { createHash } = require('crypto');
 const path = require('path');
 const { hashPassword, isPasswordHash, generatePassword } = require('./password');
 const { loadOrCreateCertificate } = require('./tls');
@@ -98,6 +99,25 @@ function readRemoteStorage() {
   return { url: url.replace(/\/+$/, ''), token, prefix };
 }
 
+// Clé du panneau d'administration (application > Paramètres > Serveur > Administration du serveur)
+const MIN_ADMIN_KEY_LENGTH = 16;
+
+/**
+ * ADMIN_SECRET_KEY : sans elle, le panneau d'administration est fermé. Seule son empreinte SHA-256 est gardée, et la variable
+ * est retirée de l'environnement du processus (elle n'apparaît dans aucun journal ni message d'erreur).
+ */
+function readAdminKey(notices) {
+  const key = process.env.ADMIN_SECRET_KEY;
+  delete process.env.ADMIN_SECRET_KEY;
+  if (key === undefined || key === '') return null;
+  if (key.length < MIN_ADMIN_KEY_LENGTH) {
+    notices.push(`[!] ADMIN_SECRET_KEY trop courte (${MIN_ADMIN_KEY_LENGTH} caractères minimum) : panneau d'administration désactivé.`);
+    return null;
+  }
+  notices.push('Panneau d\'administration : actif (clé ADMIN_SECRET_KEY).');
+  return createHash('sha256').update(key).digest('hex');
+}
+
 async function loadServerConfig() {
   const notices = [];
   let fileConfig = readConfigFile();
@@ -162,6 +182,7 @@ async function loadServerConfig() {
     sessionCodesPath: path.join(CONFIG_DIR, 'session-codes.json'),
     sessionsPath: path.join(CONFIG_DIR, 'sessions.json'),
     remoteStorage: readRemoteStorage(),
+    adminKeyHash: readAdminKey(notices),
     onRender,
     notices,
   };

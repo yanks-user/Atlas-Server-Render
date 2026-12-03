@@ -66,6 +66,19 @@ class CodeRegistry {
     this.#save();
   }
 
+  /** Panneau d'administration : { code, usedAt, retired } (sans l'empreinte du jeton). */
+  list() {
+    return [...this.#entries].map(([code, { usedAt, retired }]) => ({ code, usedAt, retired: retired === true }));
+  }
+
+  /** Libère plusieurs codes en une seule écriture. Retourne le nombre libéré. */
+  removeMany(codes) {
+    let removed = 0;
+    for (const code of codes) if (this.#entries.delete(code)) removed += 1;
+    if (removed > 0) this.#save();
+    return removed;
+  }
+
   /** Les codes de l'ancien jeton passent au nouveau (voir signaling-server.js, migrateIdentity). Retourne leur nombre. */
   transferOwner(fromToken, toToken) {
     const toHash = hashToken(toToken);

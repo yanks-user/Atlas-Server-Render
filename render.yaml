@@ -32,3 +32,6 @@ services:
       - key: TRUST_PROXY
         value: "true"
       # PORT est fourni par Render (10000 par défaut) : le serveur le lit, rien à régler.
+      # Clé du panneau d'administration dans l'application (16 caractères minimum). Laissez-la vide pour garder le panneau fermé.
+      - key: ADMIN_SECRET_KEY
+        sync: false

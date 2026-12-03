@@ -52,12 +52,26 @@ const MESSAGE_TYPES = Object.freeze({
   OFFER: 'offer',                   // { to, payload }  relayé en { from, payload }
   ANSWER: 'answer',
   ICE_CANDIDATE: 'ice-candidate',   // payload : liste de candidats (envoyés par lots)
+  // Administration du serveur (voir admin.js) : la clé ADMIN_SECRET_KEY ouvre le panneau, sur une connexion déjà authentifiée.
+  // Toutes les autres commandes admin sont refusées tant que cette connexion n'a pas donné la bonne clé.
+  ADMIN_AUTH: 'admin-auth',                 // { key }  réponse : admin-ready (journal des 200 dernières lignes) ou admin-denied
+  ADMIN_LOGOUT: 'admin-logout',             // {}  panneau fermé : plus de journal en direct
+  ADMIN_STATUS: 'admin-status',             // {}  réponse : admin-status (serveur, Upstash, sessions, connectés)
+  ADMIN_STORAGE: 'admin-storage',           // {}  réponse : admin-storage (clés Upstash, sessions gardées)
+  ADMIN_DELETE_KEY: 'admin-delete-key',     // { key }  clé Upstash (jamais l'une des trois que ce serveur tient à jour)
+  ADMIN_DELETE_SAVED: 'admin-delete-saved', // { code }  session gardée (sessions.json), et la réservation de son code
+  ADMIN_PURGE: 'admin-purge',               // { days, dryRun }  sessions gardées et codes inutilisés depuis `days` jours, clés orphelines
+  ADMIN_KICK: 'admin-kick',                 // { clientId, minutes }  déconnecté, et refusé pendant `minutes`
+  ADMIN_CLOSE_SESSION: 'admin-close-session', // { code }  tous ses membres renvoyés à l'accueil (la session gardée reste)
+  ADMIN_ANNOUNCE: 'admin-announce',         // { message | null }  bandeau chez tous les joueurs (null : retiré)
+  ADMIN_RESTART: 'admin-restart',           // {}  enregistre tout puis quitte : Render ou Docker relancent le serveur
   // Serveur -> client
   // serverVersion : version de ce serveur ; minClientVersion : application la plus ancienne qu'il accepte sans avertissement
   READY: 'ready',                   // { clientId, resumeToken, resumed, serverVersion, minClientVersion }
   // Authentification refusée, juste avant la fermeture forcée du socket : le client arrête de
-  // se reconnecter et redemande le mot de passe (code 'invalid-password' ou 'too-many-attempts')
-  AUTH_ERROR: 'auth_error',         // { code, message }
+  // se reconnecter et redemande le mot de passe (code 'invalid-password' ou 'too-many-attempts').
+  // Expulsé par l'administrateur : 'too-many-attempts' (une ancienne application garde ainsi le mot de passe), reason 'kicked', until (ms)
+  AUTH_ERROR: 'auth_error',         // { code, message, reason?, until? }
   // Pseudo réservé par un autre joueur (voir nickname-registry.js). Dans 'auth', le socket est ensuite
   // fermé ; en réponse à create-session ou join-session, la connexion reste ouverte (request : ce type)
   NAME_ERROR: 'name_error',         // { code, message, nickname, request? }
@@ -65,7 +79,7 @@ const MESSAGE_TYPES = Object.freeze({
   // restricted: true, son seul canal, et les membres de ce canal ; le gérant et son encadrement y figurent sans canal (channelId null)
   SESSION: 'session',              // { code, name, locked, settings, managerId, absentManager, customRoles, channels, members, restricted? }
   ROUTING: 'routing',               // { targets, audience: { cible: [id] }, peers: [{ id, send, receive }] }
-  SESSION_ENDED: 'session-ended',   // { reason: 'left' | 'kicked' }
+  SESSION_ENDED: 'session-ended',   // { reason: 'left' | 'kicked' | 'closed-by-admin' }
   // mutedBy: true : quelqu'un qui l'entendrait l'a mis en sourdine (lui seul) ; les autres l'entendent
   TX_GRANTED: 'tx_granted',         // { requestId, targets, mutedBy? }  le micro peut s'ouvrir
   // by : le membre qui occupe la cible (null : cible non autorisée) ; reason 'channel-muted' : un membre d'un canal visé a mis en sourdine le canal de l'émetteur
@@ -78,6 +92,13 @@ const MESSAGE_TYPES = Object.freeze({
   AVATAR: 'avatar',                 // { memberId, image | null }  image de profil d'un membre de la session (null : ses initiales)
   // result : 'released' (libéré), 'free' (n'était pas réservé), 'other' (réservé à un autre PC), 'in-session', 'error'
   NICKNAME_RELEASED: 'nickname-released', // { nickname, result }
+  // Message de l'administrateur du serveur, affiché en bandeau à tous (message null : retiré). Envoyé aussi à chaque connexion
+  SERVER_ANNOUNCEMENT: 'server-announcement', // { message | null, at }
+  // Réponses aux commandes admin (les types de demande ci-dessus servent aussi de type de réponse : admin-status, admin-storage, admin-purge)
+  ADMIN_READY: 'admin-ready',       // { logs: [{ seq, at, level, message }], logSize }
+  ADMIN_DENIED: 'admin-denied',     // { code, message }
+  ADMIN_LOG: 'admin-log',           // { entry }  nouvelle ligne du journal, en direct
+  ADMIN_DONE: 'admin-done',         // { request, message }  action faite
   ERROR: 'error',                   // { code, message, request }
 });
 
@@ -167,6 +188,13 @@ const ERROR_CODES = Object.freeze({
   SERVER_FULL: 'server-full',
   TOO_MANY_ATTEMPTS: 'too-many-attempts',
   INVALID_PASSWORD: 'invalid-password',
+  // Administration (voir admin.js)
+  ADMIN_DISABLED: 'admin-disabled',         // ADMIN_SECRET_KEY absente du serveur
+  INVALID_ADMIN_KEY: 'invalid-admin-key',
+  ADMIN_REQUIRED: 'admin-required',         // commande admin sans avoir donné la clé sur cette connexion
+  CLIENT_NOT_FOUND: 'client-not-found',
+  STORAGE_UNAVAILABLE: 'storage-unavailable',
+  KEY_PROTECTED: 'key-protected',           // clé Upstash que ce serveur tient à jour : se gère par son contenu
 });
 
 // Événements WebRTC relayés d'un pair à un autre, uniquement entre pairs autorisés
@@ -190,6 +218,26 @@ const COMMAND_PERMISSIONS = new Map([
   [MESSAGE_TYPES.KICK_MEMBER, PERMISSIONS.KICK_MEMBERS],
   [MESSAGE_TYPES.SET_LOCKED, PERMISSIONS.LOCK_SESSION],
 ]);
+
+// Commandes du panneau d'administration : refusées sans la clé (sauf admin-auth, qui la donne)
+const ADMIN_TYPES = new Set([
+  MESSAGE_TYPES.ADMIN_AUTH,
+  MESSAGE_TYPES.ADMIN_LOGOUT,
+  MESSAGE_TYPES.ADMIN_STATUS,
+  MESSAGE_TYPES.ADMIN_STORAGE,
+  MESSAGE_TYPES.ADMIN_DELETE_KEY,
+  MESSAGE_TYPES.ADMIN_DELETE_SAVED,
+  MESSAGE_TYPES.ADMIN_PURGE,
+  MESSAGE_TYPES.ADMIN_KICK,
+  MESSAGE_TYPES.ADMIN_CLOSE_SESSION,
+  MESSAGE_TYPES.ADMIN_ANNOUNCE,
+  MESSAGE_TYPES.ADMIN_RESTART,
+]);
+const ADMIN_KEY_MAX_LENGTH = 256;
+const ADMIN_KICK_MINUTES = new Set([5, 60, 1440]);
+const ADMIN_PURGE_DAYS = Object.freeze({ min: 1, max: 365 });
+const ANNOUNCEMENT_LENGTH = Object.freeze({ min: 1, max: 300 });
+const STORAGE_KEY_MAX_LENGTH = 512;
 
 // Gérant seul : rien qui permette de se donner plus de droits ne passe par un rôle
 const MANAGER_TYPES = new Set([
@@ -299,8 +347,31 @@ function parseTemplate(template) {
 const NICKNAME_ERROR = `Pseudo invalide (${NICKNAME_LENGTH.min} à ${NICKNAME_LENGTH.max} caractères).`;
 const CHANNEL_NAME_ERROR = `Nom de canal invalide (${CHANNEL_NAME_LENGTH.min} à ${CHANNEL_NAME_LENGTH.max} caractères).`;
 
+const noFields = () => ({});
+
 /** Champs attendus pour chaque type : retourne le message nettoyé, ou un texte d'erreur. */
 const PARSERS = {
+  [MESSAGE_TYPES.ADMIN_AUTH]: ({ key }) => (typeof key === 'string' && key.length > 0 && key.length <= ADMIN_KEY_MAX_LENGTH ? { key } : 'Clé admin manquante.'),
+  [MESSAGE_TYPES.ADMIN_LOGOUT]: noFields,
+  [MESSAGE_TYPES.ADMIN_STATUS]: noFields,
+  [MESSAGE_TYPES.ADMIN_STORAGE]: noFields,
+  [MESSAGE_TYPES.ADMIN_RESTART]: noFields,
+  [MESSAGE_TYPES.ADMIN_DELETE_KEY]: ({ key }) => (
+    typeof key === 'string' && key.length > 0 && key.length <= STORAGE_KEY_MAX_LENGTH && !/\p{C}/u.test(key) ? { key } : 'Clé Upstash invalide.'),
+  [MESSAGE_TYPES.ADMIN_DELETE_SAVED]: ({ code }) => (typeof code === 'string' && CODE_PATTERN.test(code) ? { code } : 'Code de session invalide.'),
+  [MESSAGE_TYPES.ADMIN_CLOSE_SESSION]: ({ code }) => (typeof code === 'string' && CODE_PATTERN.test(code) ? { code } : 'Code de session invalide.'),
+  [MESSAGE_TYPES.ADMIN_PURGE]: ({ days, dryRun }) => (
+    Number.isInteger(days) && days >= ADMIN_PURGE_DAYS.min && days <= ADMIN_PURGE_DAYS.max ? { days, dryRun: dryRun !== false } : 'Durée invalide.'),
+  [MESSAGE_TYPES.ADMIN_KICK]: ({ clientId, minutes }) => {
+    if (!isId(clientId)) return 'Joueur invalide.';
+    if (!ADMIN_KICK_MINUTES.has(minutes)) return 'Durée invalide.';
+    return { clientId, minutes };
+  },
+  [MESSAGE_TYPES.ADMIN_ANNOUNCE]: ({ message }) => {
+    if (message === null || message === '') return { message: null };
+    const text = cleanText(message, ANNOUNCEMENT_LENGTH);
+    return text ? { message: text } : `Message de ${ANNOUNCEMENT_LENGTH.min} à ${ANNOUNCEMENT_LENGTH.max} caractères.`;
+  },
   [MESSAGE_TYPES.AUTH]: ({ password, resumeToken, identityToken, nextIdentityToken, nickname, clientVersion }) => {
     if (typeof password !== 'string' || password.length > MAX_PASSWORD_LENGTH) return 'Mot de passe manquant.';
     const token = typeof resumeToken === 'string' && resumeToken.length <= MAX_TOKEN_LENGTH ? resumeToken : null;
@@ -469,6 +540,7 @@ module.exports = {
   RELAYED_TYPES,
   COMMAND_PERMISSIONS,
   MANAGER_TYPES,
+  ADMIN_TYPES,
   NICKNAME_LENGTH,
   CHANNEL_NAME_LENGTH,
   parseTemplate,

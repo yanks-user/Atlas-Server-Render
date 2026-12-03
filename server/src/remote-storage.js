@@ -232,6 +232,81 @@ class UpstashStorage {
     await this.#pushing;
   }
 
+  /* ---------- Panneau d'administration (voir admin.js) ---------- */
+
+  /** Les clés que ce serveur tient à jour (pseudos, codes, sessions gardées) : elles se gèrent par leur contenu, jamais supprimées d'un bloc. */
+  get liveKeys() {
+    return Object.keys(this.#files).map((name) => this.#key(name));
+  }
+
+  /** État de l'envoi : { failing, pending } (pending : documents qui attendent d'être envoyés). */
+  status() {
+    return { failing: this.#failing, pending: this.#pending.size };
+  }
+
+  /** Upstash répond-il ? { ok, latencyMs, error } */
+  async ping() {
+    const started = Date.now();
+    try {
+      await this.#command(['PING']);
+      return { ok: true, latencyMs: Date.now() - started, error: null };
+    } catch (err) {
+      return { ok: false, latencyMs: null, error: err.message };
+    }
+  }
+
+  /** Plusieurs commandes en une requête (API REST « pipeline ») : un résultat ou une erreur par commande. */
+  async #pipeline(commands) {
+    if (commands.length === 0) return [];
+    let response;
+    try {
+      response = await this.#fetch(`${this.#url}/pipeline`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.#token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(commands),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (err) {
+      throw new StorageError(`Upstash injoignable (${err.cause?.code ?? err.name ?? err.message})`);
+    }
+    const body = await response.json().catch(() => null);
+    if (!response.ok || !Array.isArray(body)) throw new StorageError(`Upstash : ${body?.error ?? `réponse ${response.status}`}`);
+    return body.map((item) => (item && Object.hasOwn(item, 'result') ? item.result : null));
+  }
+
+  /**
+   * Toutes les clés de la base (celles d'autres serveurs aussi, s'ils la partagent), au plus `limit` :
+   * { keys: [{ key, type, bytes, ttl, live, ours }], truncated }. ttl -1 : sans expiration.
+   */
+  async listKeys(limit = 500) {
+    const names = [];
+    let cursor = '0';
+    do {
+      const [next, batch] = await this.#command(['SCAN', cursor, 'COUNT', '200']);
+      cursor = String(next);
+      for (const name of batch) if (names.length < limit) names.push(name);
+    } while (cursor !== '0' && names.length < limit);
+    const results = await this.#pipeline(names.flatMap((name) => [['TYPE', name], ['TTL', name], ['STRLEN', name]]));
+    const live = new Set(this.liveKeys);
+    const keys = names.map((key, i) => {
+      const type = results[i * 3] ?? 'unknown';
+      return {
+        key,
+        type,
+        ttl: Number.isInteger(results[i * 3 + 1]) ? results[i * 3 + 1] : null,
+        bytes: type === 'string' && Number.isInteger(results[i * 3 + 2]) ? results[i * 3 + 2] : null,
+        live: live.has(key),
+        ours: key.startsWith(this.#prefix),
+      };
+    }).sort((a, b) => a.key.localeCompare(b.key));
+    return { keys, truncated: cursor !== '0' };
+  }
+
+  /** Supprime une clé (l'appelant a vérifié qu'elle n'est pas tenue à jour par ce serveur). Retourne true si elle existait. */
+  async deleteKey(key) {
+    return (await this.#command(['DEL', key])) === 1;
+  }
+
   /** Arrêt du serveur : envoie ce qui attend (au plus timeoutMs). Retourne true si tout est parti. */
   async flush(timeoutMs = 5000) {
     clearTimeout(this.#timer);
