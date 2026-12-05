@@ -11,6 +11,17 @@ const MAX_ENTRIES = 10000;
 // à sa prochaine connexion. Le fichier garde la trace de la remise à zéro (champ « reset ») : elle n'a lieu qu'une fois.
 const NICKNAMES_RESET = '1.17.2';
 
+// Propriétaire d'un pseudo bloqué depuis le panneau d'administration : aucun jeton n'a cette empreinte, personne ne peut le prendre
+const BLOCKED_TOKEN_HASH = '0'.repeat(64);
+
+/** Refus d'une modification faite depuis le panneau d'administration (voir put) : reason dit pourquoi. */
+class NicknameError extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
 /** Même pseudo quelles que soient la casse et les variantes Unicode (caractères pleine chasse…). */
 const nicknameKey = (nickname) => nickname.normalize('NFKC').toLocaleLowerCase('fr');
 
@@ -44,6 +55,10 @@ class NicknameRegistry {
 
   get size() {
     return this.#entries.size;
+  }
+
+  get maxEntries() {
+    return this.#maxEntries;
   }
 
   /** Lit le fichier s'il existe ; lève une erreur s'il est invalide. Fait la remise à zéro unique si elle n'a pas encore eu lieu. */
@@ -110,6 +125,42 @@ class NicknameRegistry {
   }
 
   /**
+   * Panneau d'administration : réserve un pseudo (sans `from`) ou modifie la réservation de `from` (pseudo, propriétaire,
+   * ou les deux). `tokenHash` : empreinte du jeton du propriétaire (BLOCKED_TOKEN_HASH : personne) ; null garde celui de
+   * la réservation modifiée. Une réservation modifiée garde sa date. Retourne la réservation enregistrée.
+   * Lève NicknameError : 'missing' (from n'est plus réservé), 'taken' (le nouveau pseudo appartient à une autre
+   * réservation), 'full' (registre plein), 'write' (fichier non écrit : rien n'a changé).
+   */
+  put({ from = null, nickname, tokenHash = null }) {
+    this.#refresh();
+    const fromKey = from === null ? null : nicknameKey(from);
+    const previous = fromKey === null ? null : this.#entries.get(fromKey);
+    if (fromKey !== null && !previous) throw new NicknameError('missing', `Le pseudo « ${from} » n'est plus réservé.`);
+    if (!previous && !tokenHash) throw new TypeError('put : propriétaire manquant');
+    const key = nicknameKey(nickname);
+    if (key !== fromKey && this.#entries.has(key)) {
+      throw new NicknameError('taken', `Le pseudo « ${this.#entries.get(key).nickname} » est déjà réservé.`);
+    }
+    if (!previous && this.#entries.size >= this.#maxEntries) {
+      throw new NicknameError('full', 'Le serveur a atteint son nombre maximal de pseudos enregistrés.');
+    }
+    const entry = {
+      ...previous,
+      nickname,
+      tokenHash: tokenHash ?? previous.tokenHash,
+      registeredAt: previous?.registeredAt ?? new Date().toISOString(),
+    };
+    const before = new Map(this.#entries);
+    if (fromKey !== null) this.#entries.delete(fromKey);
+    this.#entries.set(key, entry);
+    if (this.#filePath && !this.#save()) {
+      this.#entries = before;
+      throw new NicknameError('write', `${this.#filePath} n'a pas pu être modifié : rien n'a changé.`);
+    }
+    return { key, ...entry };
+  }
+
+  /**
    * Bouton « Libérer mon pseudo » de l'application : le pseudo est libéré seulement s'il appartient à ce jeton.
    * @returns {'released' | 'free' | 'other'} libéré ; n'était pas réservé ; appartient à quelqu'un d'autre (rien n'est fait)
    */
@@ -171,4 +222,4 @@ class NicknameRegistry {
   }
 }
 
-module.exports = { NicknameRegistry, nicknameKey };
+module.exports = { NicknameRegistry, NicknameError, nicknameKey, BLOCKED_TOKEN_HASH };

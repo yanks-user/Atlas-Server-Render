@@ -67,6 +67,10 @@ const MESSAGE_TYPES = Object.freeze({
   ADMIN_RESTART: 'admin-restart',           // {}  enregistre tout puis quitte : Render ou Docker relancent le serveur
   ADMIN_UPDATE_CHECK: 'admin-update-check', // {}  cherche tout de suite la dernière version publiée (réponse : admin-done)
   ADMIN_DEPLOY: 'admin-deploy',             // {}  Render seulement (RENDER_DEPLOY_HOOK_URL) : construit et déploie la dernière version
+  ADMIN_NICKNAMES: 'admin-nicknames',       // {}  réponse : admin-nicknames (pseudos réservés, appareils des joueurs connectés)
+  ADMIN_NICKNAME_ADD: 'admin-nickname-add', // { nickname, owner }  réserve un pseudo (owner : voir parseOwner)
+  ADMIN_NICKNAME_EDIT: 'admin-nickname-edit', // { nickname, newNickname, owner }  renomme et/ou change de propriétaire
+  ADMIN_NICKNAME_REMOVE: 'admin-nickname-remove', // { nickname }  libère le pseudo
   // Serveur -> client
   // serverVersion : version de ce serveur ; minClientVersion : application la plus ancienne qu'il accepte sans avertissement
   READY: 'ready',                   // { clientId, resumeToken, resumed, serverVersion, minClientVersion }
@@ -199,6 +203,8 @@ const ERROR_CODES = Object.freeze({
   KEY_PROTECTED: 'key-protected',           // clé Upstash que ce serveur tient à jour : se gère par son contenu
   DEPLOY_UNAVAILABLE: 'deploy-unavailable', // pas de RENDER_DEPLOY_HOOK_URL, ou mise à jour déjà demandée il y a peu
   DEPLOY_FAILED: 'deploy-failed',           // Render n'a pas accepté la demande
+  NICKNAME_NOT_FOUND: 'nickname-not-found', // pseudo (ou appareil) qui n'est plus réservé
+  SAVE_FAILED: 'save-failed',               // fichier de données non écrit : rien n'a changé
 });
 
 // Événements WebRTC relayés d'un pair à un autre, uniquement entre pairs autorisés
@@ -238,12 +244,18 @@ const ADMIN_TYPES = new Set([
   MESSAGE_TYPES.ADMIN_RESTART,
   MESSAGE_TYPES.ADMIN_UPDATE_CHECK,
   MESSAGE_TYPES.ADMIN_DEPLOY,
+  MESSAGE_TYPES.ADMIN_NICKNAMES,
+  MESSAGE_TYPES.ADMIN_NICKNAME_ADD,
+  MESSAGE_TYPES.ADMIN_NICKNAME_EDIT,
+  MESSAGE_TYPES.ADMIN_NICKNAME_REMOVE,
 ]);
 const ADMIN_KEY_MAX_LENGTH = 256;
 const ADMIN_KICK_MINUTES = new Set([5, 60, 1440]);
 const ADMIN_PURGE_DAYS = Object.freeze({ min: 1, max: 365 });
 const ANNOUNCEMENT_LENGTH = Object.freeze({ min: 1, max: 300 });
 const STORAGE_KEY_MAX_LENGTH = 512;
+// Appareil d'un pseudo réservé : début de l'empreinte de son jeton, comme « node scripts/users.js list »
+const DEVICE_PATTERN = /^[0-9a-f]{12}$/;
 
 // Gérant seul : rien qui permette de se donner plus de droits ne passe par un rôle
 const MANAGER_TYPES = new Set([
@@ -355,6 +367,20 @@ const CHANNEL_NAME_ERROR = `Nom de canal invalide (${CHANNEL_NAME_LENGTH.min} à
 
 const noFields = () => ({});
 
+/**
+ * Propriétaire d'un pseudo réservé depuis le panneau : { type: 'nobody' } (pseudo bloqué), { type: 'client', clientId }
+ * (l'appareil d'un joueur connecté), { type: 'device', device } (l'appareil d'un autre pseudo réservé), et pour une
+ * modification { type: 'keep' }. Null si invalide.
+ */
+function parseOwner(owner, { allowKeep }) {
+  if (!owner || typeof owner !== 'object') return null;
+  if (owner.type === 'keep') return allowKeep ? { type: 'keep' } : null;
+  if (owner.type === 'nobody') return { type: 'nobody' };
+  if (owner.type === 'client') return isId(owner.clientId) ? { type: 'client', clientId: owner.clientId } : null;
+  if (owner.type === 'device') return typeof owner.device === 'string' && DEVICE_PATTERN.test(owner.device) ? { type: 'device', device: owner.device } : null;
+  return null;
+}
+
 /** Champs attendus pour chaque type : retourne le message nettoyé, ou un texte d'erreur. */
 const PARSERS = {
   [MESSAGE_TYPES.ADMIN_AUTH]: ({ key }) => (typeof key === 'string' && key.length > 0 && key.length <= ADMIN_KEY_MAX_LENGTH ? { key } : 'Clé admin manquante.'),
@@ -364,6 +390,24 @@ const PARSERS = {
   [MESSAGE_TYPES.ADMIN_RESTART]: noFields,
   [MESSAGE_TYPES.ADMIN_UPDATE_CHECK]: noFields,
   [MESSAGE_TYPES.ADMIN_DEPLOY]: noFields,
+  [MESSAGE_TYPES.ADMIN_NICKNAMES]: noFields,
+  [MESSAGE_TYPES.ADMIN_NICKNAME_ADD]: ({ nickname, owner }) => {
+    const clean = cleanText(nickname, NICKNAME_LENGTH);
+    if (!clean) return NICKNAME_ERROR;
+    const parsedOwner = parseOwner(owner, { allowKeep: false });
+    return parsedOwner ? { nickname: clean, owner: parsedOwner } : 'Propriétaire invalide.';
+  },
+  [MESSAGE_TYPES.ADMIN_NICKNAME_EDIT]: ({ nickname, newNickname, owner }) => {
+    const clean = cleanText(nickname, NICKNAME_LENGTH);
+    const cleanNew = cleanText(newNickname, NICKNAME_LENGTH);
+    if (!clean || !cleanNew) return NICKNAME_ERROR;
+    const parsedOwner = parseOwner(owner, { allowKeep: true });
+    return parsedOwner ? { nickname: clean, newNickname: cleanNew, owner: parsedOwner } : 'Propriétaire invalide.';
+  },
+  [MESSAGE_TYPES.ADMIN_NICKNAME_REMOVE]: ({ nickname }) => {
+    const clean = cleanText(nickname, NICKNAME_LENGTH);
+    return clean ? { nickname: clean } : NICKNAME_ERROR;
+  },
   [MESSAGE_TYPES.ADMIN_DELETE_KEY]: ({ key }) => (
     typeof key === 'string' && key.length > 0 && key.length <= STORAGE_KEY_MAX_LENGTH && !/\p{C}/u.test(key) ? { key } : 'Clé Upstash invalide.'),
   [MESSAGE_TYPES.ADMIN_DELETE_SAVED]: ({ code }) => (typeof code === 'string' && CODE_PATTERN.test(code) ? { code } : 'Code de session invalide.'),

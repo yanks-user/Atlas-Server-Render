@@ -9,12 +9,13 @@
 // Avec Docker :  docker compose exec atlas node scripts/users.js list
 //
 // Le serveur n'a pas besoin d'être arrêté : il relit users.json dès qu'il change.
+// Le panneau d'administration de l'application (onglet Pseudos) fait la même chose, et plus : réserver, renommer, bloquer.
 // Même config.env que le serveur : SERVER_CONFIG y désigne le dossier de users.json.
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', 'config.env'), quiet: true });
 
 const { USERS_PATH } = require('../src/config');
-const { NicknameRegistry, nicknameKey } = require('../src/nickname-registry');
+const { NicknameRegistry, nicknameKey, BLOCKED_TOKEN_HASH } = require('../src/nickname-registry');
 
 const USAGE = `Pseudos réservés (users.json)
 
@@ -28,7 +29,8 @@ Le serveur n'a pas besoin d'être arrêté : il relit le fichier dès qu'il chan
 const quietLogger = { info: () => {}, warn: (message) => console.warn(message) };
 
 const shortDate = (iso) => String(iso).slice(0, 16).replace('T', ' ');
-const shortHash = (hash) => hash.slice(0, 12);
+// Pseudo bloqué depuis le panneau d'administration : il n'appartient à aucun PC
+const shortHash = (hash) => (hash === BLOCKED_TOKEN_HASH ? 'bloqué (personne)' : hash.slice(0, 12));
 
 function list(registry, filter) {
   const needle = filter ? nicknameKey(filter) : null;

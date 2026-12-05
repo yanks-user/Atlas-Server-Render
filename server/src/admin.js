@@ -3,6 +3,8 @@ const { MESSAGE_TYPES, ERROR_CODES } = require('./protocol');
 const { AuthGuard } = require('./security');
 const { SessionError } = require('./session');
 const { VERSION, compareVersions } = require('./version');
+const { hashToken } = require('./reservation-file');
+const { BLOCKED_TOKEN_HASH, NicknameError, nicknameKey } = require('./nickname-registry');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Mauvaises clés : 5 essais en 10 minutes, puis 15 minutes de blocage pour cette adresse (le jeu, lui, reste ouvert)
@@ -11,7 +13,12 @@ const RESTART_DELAY_MS = 500;
 // Une mise à jour demandée à Render dure quelques minutes : pas de seconde demande pendant ce temps
 const DEPLOY_COOLDOWN_MS = 3 * 60 * 1000;
 
+// Appareil d'un pseudo réservé : début de l'empreinte du jeton de son PC (comme « node scripts/users.js list »).
+// Ne permet pas de se faire passer pour lui : le jeton lui-même ne quitte jamais l'application du joueur.
+const DEVICE_LENGTH = 12;
+
 const sha256 = (text) => createHash('sha256').update(text).digest();
+const deviceOf = (tokenHash) => (tokenHash === BLOCKED_TOKEN_HASH ? null : tokenHash.slice(0, DEVICE_LENGTH));
 
 /**
  * Panneau d'administration du serveur, ouvert depuis l'application (Paramètres > Serveur > Administration du serveur).
@@ -238,6 +245,134 @@ function createAdmin({ adminKeyHash, logBuffer, storage, logger, hosting = {}, u
     if (!dryRun) send(client, await storageReport());
   }
 
+  /* ---------- Pseudos réservés ---------- */
+
+  /** Joueurs connectés qui ont une identité (toutes les versions récentes) : { client, tokenHash }. */
+  function identifiedClients() {
+    return [...server.clientsById.values()]
+      .filter((client) => client.identityToken)
+      .map((client) => ({ client, tokenHash: hashToken(client.identityToken) }));
+  }
+
+  /**
+   * Tous les pseudos réservés, du plus ancien au plus récent, avec l'appareil propriétaire (null : bloqué) et le joueur
+   * qui l'utilise en ce moment ; et les joueurs connectés, à qui le panneau peut donner un pseudo.
+   */
+  function nicknamesReport() {
+    const connected = identifiedClients();
+    const usingNow = new Map();
+    for (const { client, tokenHash } of connected) {
+      if (client.nickname) usingNow.set(nicknameKey(client.nickname), { client, tokenHash });
+    }
+    return {
+      type: MESSAGE_TYPES.ADMIN_NICKNAMES,
+      at: Date.now(),
+      max: server.nicknames.maxEntries ?? null,
+      nicknames: server.nicknames.list().map((entry) => {
+        const user = usingNow.get(entry.key);
+        return {
+          nickname: entry.nickname,
+          device: deviceOf(entry.tokenHash),
+          registeredAt: entry.registeredAt,
+          online: Boolean(user),
+          // Pseudo donné à un autre appareil (ou bloqué) pendant que son ancien propriétaire l'utilise : il le garde jusqu'à sa déconnexion
+          otherDevice: Boolean(user) && user.tokenHash !== entry.tokenHash,
+          sessionCode: user?.client.session?.code ?? null,
+        };
+      }),
+      clients: connected.map(({ client, tokenHash }) => ({
+        id: client.id,
+        nickname: client.nickname,
+        device: deviceOf(tokenHash),
+        sessionCode: client.session?.code ?? null,
+        self: false,
+      })),
+    };
+  }
+
+  function sendNicknames(client) {
+    const report = nicknamesReport();
+    for (const entry of report.clients) entry.self = entry.id === client.id;
+    send(client, report);
+  }
+
+  /** Empreinte du propriétaire choisi dans le panneau (voir parseOwner dans protocol.js) ; null : inchangé. */
+  function ownerHash(owner) {
+    if (owner.type === 'keep') return null;
+    if (owner.type === 'nobody') return BLOCKED_TOKEN_HASH;
+    if (owner.type === 'client') {
+      const target = server.clientsById.get(owner.clientId);
+      if (!target?.identityToken) throw fail(ERROR_CODES.CLIENT_NOT_FOUND, 'Ce joueur n\'est plus connecté.');
+      return hashToken(target.identityToken);
+    }
+    const hashes = new Set([
+      ...server.nicknames.list().map((entry) => entry.tokenHash),
+      ...identifiedClients().map((entry) => entry.tokenHash),
+    ].filter((hash) => hash !== BLOCKED_TOKEN_HASH && hash.startsWith(owner.device)));
+    if (hashes.size !== 1) throw fail(ERROR_CODES.NICKNAME_NOT_FOUND, `L'appareil ${owner.device} n'a plus de pseudo réservé et n'est pas connecté.`);
+    return [...hashes][0];
+  }
+
+  /** « l'appareil de Léa » (connectée), sinon « l'appareil 3fa2c1b09e4d » */
+  function deviceLabel(tokenHash) {
+    const user = identifiedClients().find((entry) => entry.tokenHash === tokenHash && entry.client.nickname);
+    return user ? `l'appareil de ${user.client.nickname}` : `l'appareil ${deviceOf(tokenHash)}`;
+  }
+
+  /** NicknameError (registre) en refus lisible par le panneau. */
+  function putNickname(change) {
+    try {
+      return server.nicknames.put(change);
+    } catch (err) {
+      if (!(err instanceof NicknameError)) throw err;
+      const codes = { missing: ERROR_CODES.NICKNAME_NOT_FOUND, taken: ERROR_CODES.NICKNAME_RESERVED, full: ERROR_CODES.SERVER_FULL, write: ERROR_CODES.SAVE_FAILED };
+      throw fail(codes[err.reason], err.message);
+    }
+  }
+
+  function addNickname(client, { nickname, owner }) {
+    const entry = putNickname({ nickname, tokenHash: ownerHash(owner) });
+    logger.info(`[admin] pseudo « ${entry.nickname} » réservé (${deviceOf(entry.tokenHash) ?? 'bloqué'}) par ${who(client)}`);
+    done(client, MESSAGE_TYPES.ADMIN_NICKNAME_ADD, entry.tokenHash === BLOCKED_TOKEN_HASH
+      ? `Pseudo « ${entry.nickname} » bloqué : personne ne peut le prendre.`
+      : `Pseudo « ${entry.nickname} » réservé pour ${deviceLabel(entry.tokenHash)}.`);
+    sendNicknames(client);
+  }
+
+  function editNickname(client, { nickname, newNickname, owner }) {
+    const before = server.nicknames.list().find((entry) => entry.key === nicknameKey(nickname));
+    if (!before) throw fail(ERROR_CODES.NICKNAME_NOT_FOUND, `Le pseudo « ${nickname} » n'est plus réservé.`);
+    const tokenHash = ownerHash(owner);
+    if (newNickname === before.nickname && (tokenHash === null || tokenHash === before.tokenHash)) {
+      done(client, MESSAGE_TYPES.ADMIN_NICKNAME_EDIT, 'Aucun changement.');
+      return;
+    }
+    const entry = putNickname({ from: before.nickname, nickname: newNickname, tokenHash });
+    const renamed = entry.nickname !== before.nickname;
+    const moved = entry.tokenHash !== before.tokenHash;
+    logger.info(`[admin] pseudo « ${before.nickname} » modifié par ${who(client)}${renamed ? ` : devient « ${entry.nickname} »` : ''}${moved ? ` (${deviceOf(before.tokenHash) ?? 'bloqué'} → ${deviceOf(entry.tokenHash) ?? 'bloqué'})` : ''}`);
+    let text = renamed ? `« ${before.nickname} » devient « ${entry.nickname} »` : `Pseudo « ${entry.nickname} »`;
+    if (moved) {
+      text += renamed ? ',' : '';
+      text += entry.tokenHash === BLOCKED_TOKEN_HASH ? ' bloqué : personne ne peut le prendre' : ` donné à ${deviceLabel(entry.tokenHash)}`;
+    }
+    done(client, MESSAGE_TYPES.ADMIN_NICKNAME_EDIT, `${text}.`);
+    sendNicknames(client);
+  }
+
+  function removeNickname(client, { nickname }) {
+    let removed;
+    try {
+      removed = server.nicknames.remove(nickname);
+    } catch (err) {
+      throw fail(ERROR_CODES.SAVE_FAILED, err.message);
+    }
+    if (!removed) throw fail(ERROR_CODES.NICKNAME_NOT_FOUND, `Le pseudo « ${nickname} » n'est plus réservé.`);
+    logger.info(`[admin] pseudo « ${removed.nickname} » libéré par ${who(client)}`);
+    done(client, MESSAGE_TYPES.ADMIN_NICKNAME_REMOVE, `Pseudo « ${removed.nickname} » libéré : le prochain joueur qui l'utilise le réserve.`);
+    sendNicknames(client);
+  }
+
   /* ---------- Modération ---------- */
 
   function kick(client, { clientId, minutes }) {
@@ -326,6 +461,10 @@ function createAdmin({ adminKeyHash, logBuffer, storage, logger, hosting = {}, u
       case MESSAGE_TYPES.ADMIN_RESTART: restart(client); return;
       case MESSAGE_TYPES.ADMIN_UPDATE_CHECK: await checkUpdate(client); return;
       case MESSAGE_TYPES.ADMIN_DEPLOY: await deploy(client); return;
+      case MESSAGE_TYPES.ADMIN_NICKNAMES: sendNicknames(client); return;
+      case MESSAGE_TYPES.ADMIN_NICKNAME_ADD: addNickname(client, message); return;
+      case MESSAGE_TYPES.ADMIN_NICKNAME_EDIT: editNickname(client, message); return;
+      case MESSAGE_TYPES.ADMIN_NICKNAME_REMOVE: removeNickname(client, message); return;
       default:
     }
   }
