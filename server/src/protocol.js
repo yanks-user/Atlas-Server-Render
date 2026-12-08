@@ -21,6 +21,9 @@ const MESSAGE_TYPES = Object.freeze({
   SET_MUTES: 'set-mutes',           // { members: [id], channels: [id] }
   // Libère son pseudo (avant de désinstaller Atlas, par exemple) : seulement s'il est réservé à son propre jeton, et hors session
   RELEASE_NICKNAME: 'release-nickname', // { nickname }  réponse : nickname-released
+  // Au lancement, l'application demande lesquelles de ses sessions favorites et de sa dernière session rejointe existent encore.
+  // Réponse : sessions-checked. Hors session aussi ; nombre de codes différents limité par adresse (voir LIMITS.checkedCodesPerIp)
+  CHECK_SESSIONS: 'check-sessions', // { codes: [code] }  MAX_CHECKED_CODES codes au plus
   // Gérant -> serveur
   CREATE_CHANNEL: 'create-channel', // { name }
   RENAME_CHANNEL: 'rename-channel', // { channelId, name }
@@ -98,6 +101,8 @@ const MESSAGE_TYPES = Object.freeze({
   AVATAR: 'avatar',                 // { memberId, image | null }  image de profil d'un membre de la session (null : ses initiales)
   // result : 'released' (libéré), 'free' (n'était pas réservé), 'other' (réservé à un autre PC), 'in-session', 'error'
   NICKNAME_RELEASED: 'nickname-released', // { nickname, result }
+  // État de chaque code demandé (voir SESSION_STATUS) ; un code absent n'a pas été vérifié (limite atteinte) : l'application le garde
+  SESSIONS_CHECKED: 'sessions-checked', // { results: { code: statut } }
   // Message de l'administrateur du serveur, affiché en bandeau à tous (message null : retiré). Envoyé aussi à chaque connexion
   SERVER_ANNOUNCEMENT: 'server-announcement', // { message | null, at }
   // Réponses aux commandes admin (les types de demande ci-dessus servent aussi de type de réponse : admin-status, admin-storage, admin-purge)
@@ -107,6 +112,16 @@ const MESSAGE_TYPES = Object.freeze({
   ADMIN_DONE: 'admin-done',         // { request, message }  action faite
   ERROR: 'error',                   // { code, message, request }
 });
+
+// Réponse à check-sessions, dans l'ordre où join-session les distingue. RETIRED et UNKNOWN : rejoindre ce code échouerait toujours
+const SESSION_STATUS = Object.freeze({
+  OPEN: 'open',         // en cours
+  SAVED: 'saved',       // gardée : rouverte dès que quelqu'un la rejoint
+  RESERVED: 'reserved', // code toujours à son gérant, mais la session n'est pas ouverte
+  RETIRED: 'retired',   // code remplacé par son gérant
+  UNKNOWN: 'unknown',   // aucune session avec ce code (jamais créée, ou effacée par l'administrateur)
+});
+const MAX_CHECKED_CODES = 40;
 
 // Cibles de la RAD
 const TARGETS = Object.freeze({
@@ -473,6 +488,11 @@ const PARSERS = {
     const clean = cleanText(nickname, NICKNAME_LENGTH);
     return clean ? { nickname: clean } : NICKNAME_ERROR;
   },
+  [MESSAGE_TYPES.CHECK_SESSIONS]: ({ codes }) => {
+    if (!Array.isArray(codes) || codes.length > MAX_CHECKED_CODES) return `Liste de codes invalide (${MAX_CHECKED_CODES} au plus).`;
+    const clean = codes.map((code) => (typeof code === 'string' ? code.trim().toUpperCase() : ''));
+    return clean.every((code) => CODE_PATTERN.test(code)) ? { codes: [...new Set(clean)] } : 'Code de session invalide (4 caractères).';
+  },
 
   [MESSAGE_TYPES.TX_REQUEST]: ({ requestId, targets }) => (isRequestId(requestId) && Array.isArray(targets)
     && targets.length > 0 && targets.length <= MAX_TX_TARGETS && targets.every(isTarget)
@@ -589,6 +609,8 @@ module.exports = {
   MAX_CUSTOM_ROLES,
   DEFAULT_SESSION_SETTINGS,
   ERROR_CODES,
+  SESSION_STATUS,
+  MAX_CHECKED_CODES,
   RELAYED_TYPES,
   COMMAND_PERMISSIONS,
   MANAGER_TYPES,

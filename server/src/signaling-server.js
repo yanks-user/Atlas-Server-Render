@@ -1,6 +1,8 @@
 const { randomUUID, randomBytes } = require('crypto');
 const { WebSocketServer, WebSocket } = require('ws');
-const { MESSAGE_TYPES, ERROR_CODES, RELAYED_TYPES, COMMAND_PERMISSIONS, MANAGER_TYPES, ADMIN_TYPES, parseMessage } = require('./protocol');
+const {
+  MESSAGE_TYPES, ERROR_CODES, SESSION_STATUS, RELAYED_TYPES, COMMAND_PERMISSIONS, MANAGER_TYPES, ADMIN_TYPES, parseMessage,
+} = require('./protocol');
 const { SessionRegistry, SessionError, NO_MUTES } = require('./session');
 const { RateLimiter, AuthGuard } = require('./security');
 const { verifyPassword } = require('./password');
@@ -40,6 +42,10 @@ const LIMITS = Object.freeze({
   maxSessions: 200,
   maxMembersPerSession: 24,
   maxChannelsPerSession: 20,
+  // check-sessions : codes différents vérifiés par adresse et par heure. Assez pour une soirée en réseau local (les joueurs
+  // y ont les mêmes favoris), bien trop peu pour chercher des codes au hasard (il y en a 1,7 million)
+  checkedCodesPerIp: 100,
+  checkedCodesWindowMs: 60 * 60 * 1000,
 });
 
 /**
@@ -83,6 +89,8 @@ function createSignalingServer({
   const clientsById = new Map();
   /** @type {Map<string, number>} joueurs expulsés par l'administrateur : « id:<empreinte> » ou « ip:<adresse> » -> fin du blocage (ms) */
   const kickedUntil = new Map();
+  /** @type {Map<string, { firstAt: number, codes: Set<string> }>} codes vérifiés par check-sessions, par adresse (voir handleCheckSessions) */
+  const checkedCodes = new Map();
   /** Bandeau de l'administrateur, montré à tous et à chaque connexion : { message, at } ou null */
   let announcement = null;
 
@@ -275,6 +283,40 @@ function createSignalingServer({
       if (client.nickname?.toLocaleLowerCase('fr') === nickname.toLocaleLowerCase('fr')) client.nickname = null;
     }
     send(client, { type: MESSAGE_TYPES.NICKNAME_RELEASED, nickname, result });
+  }
+
+  /** Ce que donnerait join-session avec ce code (voir handleJoinSession), sans rien ouvrir. */
+  function sessionStatus(code) {
+    if (registry.get(code)) return SESSION_STATUS.OPEN;
+    if (codes.isRetired(code)) return SESSION_STATUS.RETIRED;
+    if (sessions.has(code)) return SESSION_STATUS.SAVED;
+    if (codes.isReserved(code)) return SESSION_STATUS.RESERVED;
+    return SESSION_STATUS.UNKNOWN;
+  }
+
+  /**
+   * Quelles sessions existent encore (favoris et dernière session rejointe, au lancement de l'application). Sans limite, ce serait
+   * un moyen d'essayer des codes au hasard : chaque adresse ne vérifie que checkedCodesPerIp codes différents par période, redemander
+   * les mêmes ne coûte rien. Les codes au-delà (et tous, pour une adresse bloquée) ne sont pas vérifiés : l'application les garde.
+   */
+  function handleCheckSessions(client, { codes: requested }) {
+    const results = {};
+    if (!authGuard.isBanned(client.ip)) {
+      const now = Date.now();
+      let budget = checkedCodes.get(client.ip);
+      if (!budget || now - budget.firstAt > config.checkedCodesWindowMs) {
+        budget = { firstAt: now, codes: new Set() };
+        checkedCodes.set(client.ip, budget);
+      }
+      for (const code of requested) {
+        if (!budget.codes.has(code) && budget.codes.size >= config.checkedCodesPerIp) continue;
+        budget.codes.add(code);
+        results[code] = sessionStatus(code);
+      }
+    }
+    const skipped = requested.length - Object.keys(results).length;
+    if (skipped > 0) logger.warn(`[!] ${label(client)} : ${skipped} code(s) de session non vérifié(s) (limite par adresse atteinte)`);
+    send(client, { type: MESSAGE_TYPES.SESSIONS_CHECKED, results });
   }
 
   /** Gardées tant que la connexion dure, session ou pas : l'application les renvoie à chaque reconnexion et à chaque changement. */
@@ -558,6 +600,7 @@ function createSignalingServer({
       case MESSAGE_TYPES.SET_AVATAR: handleSetAvatar(client, message); return;
       case MESSAGE_TYPES.SET_MUTES: handleSetMutes(client, message); return;
       case MESSAGE_TYPES.RELEASE_NICKNAME: handleReleaseNickname(client, message); return;
+      case MESSAGE_TYPES.CHECK_SESSIONS: handleCheckSessions(client, message); return;
       default:
     }
 
@@ -912,6 +955,7 @@ function createSignalingServer({
     admin.prune();
     const now = Date.now();
     for (const [key, until] of kickedUntil) if (until <= now) kickedUntil.delete(key);
+    for (const [ip, budget] of checkedCodes) if (now - budget.firstAt > config.checkedCodesWindowMs) checkedCodes.delete(ip);
   }, config.heartbeatIntervalMs);
 
   wss.on('close', () => clearInterval(heartbeat));
