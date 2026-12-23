@@ -8,7 +8,9 @@ const MESSAGE_TYPES = Object.freeze({
   // Devient gérant ; template : canaux et règles à recréer ; code : celui de la session relancée, s'il est disponible ;
   // resume : retrouver la session telle qu'elle était si le serveur l'a gardée (template ne sert alors qu'à défaut)
   CREATE_SESSION: 'create-session', // { nickname, template?, code?, resume? }
-  JOIN_SESSION: 'join-session',     // { code, nickname }          arrive hors canal vocal
+  // Arrive dans le canal par défaut de la session s'il y en a un, sinon dans celui d'où il était parti, sinon hors canal vocal.
+  // previousChannelId : retour automatique après une coupure, le canal où il était (null : aucun). Il y retrouve sa place (voir Session.addMember)
+  JOIN_SESSION: 'join-session',     // { code, nickname, previousChannelId? }
   LEAVE_SESSION: 'leave-session',   // {}
   JOIN_CHANNEL: 'join-channel',     // { channelId | null }        se déplace soi-même (null = quitter le vocal)
   // Prise de parole : demande vers une ou plusieurs cibles (voir TARGETS), accordée ou refusée d'un bloc
@@ -47,6 +49,8 @@ const MESSAGE_TYPES = Object.freeze({
   SAVE_ROLE: 'save-role',           // { id?, name, permissions }  sans id : crée le rôle personnalisé
   // Rôle donné aux arrivants (voir ROLES, ou l'identifiant d'un rôle personnalisé ; jamais « gérant »)
   SET_DEFAULT_ROLE: 'set-default-role', // { role }
+  // Canal où arrive chaque personne qui rejoint la session (null : aucun)
+  SET_DEFAULT_CHANNEL: 'set-default-channel', // { channelId | null }
   DELETE_ROLE: 'delete-role',       // { id }  ceux qui l'ont redeviennent joueurs
   REGENERATE_CODE: 'regenerate-code', // {}  nouveau code ; l'ancien ne permet plus de rejoindre
   // Champs absents inchangés ; réglages : voir DEFAULT_SESSION_SETTINGS
@@ -86,7 +90,8 @@ const MESSAGE_TYPES = Object.freeze({
   NAME_ERROR: 'name_error',         // { code, message, nickname, request? }
   // État complet (managerId null : gérant parti). Les canaux masqués (réglage hideOtherChannels) donnent à chaque joueur son propre état :
   // restricted: true, son seul canal, et les membres de ce canal ; le gérant et son encadrement y figurent sans canal (channelId null)
-  SESSION: 'session',              // { code, name, locked, settings, managerId, absentManager, customRoles, channels, members, restricted? }
+  // defaultChannel : canal où l'on arrive (null : aucun) ; canaux masqués, il n'est donné qu'à ceux qui y sont
+  SESSION: 'session',              // { code, name, locked, settings, managerId, absentManager, customRoles, defaultRole, defaultChannel, channels, members, restricted? }
   ROUTING: 'routing',               // { targets, audience: { cible: [id] }, peers: [{ id, send, receive }] }
   SESSION_ENDED: 'session-ended',   // { reason: 'left' | 'kicked' | 'closed-by-admin' }
   // mutedBy: true : quelqu'un qui l'entendrait l'a mis en sourdine (lui seul) ; les autres l'entendent
@@ -279,6 +284,7 @@ const MANAGER_TYPES = new Set([
   MESSAGE_TYPES.SAVE_ROLE,
   MESSAGE_TYPES.DELETE_ROLE,
   MESSAGE_TYPES.SET_DEFAULT_ROLE,
+  MESSAGE_TYPES.SET_DEFAULT_CHANNEL,
   MESSAGE_TYPES.REGENERATE_CODE,
   MESSAGE_TYPES.SET_SESSION_SETTINGS,
 ]);
@@ -371,6 +377,8 @@ function parseTemplate(template) {
   const parsed = { channels, name, settings: parseSettings(template.settings) };
   // Rôle par défaut des arrivants (absent des anciens modèles) : vérifié par la session, qui ignore un rôle inconnu
   if (typeof template.defaultRole === 'string' && isId(template.defaultRole) && template.defaultRole !== 'manager') parsed.defaultRole = template.defaultRole;
+  // Canal par défaut (absent des anciens modèles ; null : aucun) : vérifié par la session, qui ignore un canal inconnu
+  if (template.defaultChannel !== undefined) parsed.defaultChannel = isId(template.defaultChannel) ? template.defaultChannel : null;
   // Absents d'un ancien modèle : la session garde ceux qu'elle a
   if (template.customRoles === undefined) return parsed;
   const customRoles = parseCustomRoles(template.customRoles);
@@ -467,11 +475,13 @@ const PARSERS = {
     return typeof parsed === 'string' ? parsed : { ...requested, template: parsed };
   },
 
-  [MESSAGE_TYPES.JOIN_SESSION]: ({ code, nickname }) => {
+  [MESSAGE_TYPES.JOIN_SESSION]: ({ code, nickname, previousChannelId }) => {
     const cleanCode = typeof code === 'string' ? code.trim().toUpperCase() : '';
     if (!CODE_PATTERN.test(cleanCode)) return 'Code de session invalide (4 caractères).';
     const clean = cleanText(nickname, NICKNAME_LENGTH);
-    return clean ? { code: cleanCode, nickname: clean } : NICKNAME_ERROR;
+    if (!clean) return NICKNAME_ERROR;
+    // Absent (arrivée normale, ancienne application) ou illisible : ignoré
+    return { code: cleanCode, nickname: clean, ...(isChannelOrNone(previousChannelId) ? { previousChannelId } : {}) };
   },
 
   [MESSAGE_TYPES.LEAVE_SESSION]: () => ({}),
@@ -558,6 +568,7 @@ const PARSERS = {
 
   [MESSAGE_TYPES.DELETE_ROLE]: ({ id }) => (isId(id) ? { id } : 'Rôle invalide.'),
   [MESSAGE_TYPES.SET_DEFAULT_ROLE]: ({ role }) => (isId(role) && role !== 'manager' ? { role } : 'Rôle invalide.'),
+  [MESSAGE_TYPES.SET_DEFAULT_CHANNEL]: ({ channelId }) => (isChannelOrNone(channelId) ? { channelId } : 'Canal invalide.'),
 
   // name : texte (vide = sans nom) ; droits : booléens. Au moins un champ.
   [MESSAGE_TYPES.SET_SESSION_SETTINGS]: ({ name, ...rights }) => {

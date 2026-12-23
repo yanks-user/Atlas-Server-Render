@@ -41,7 +41,8 @@ function generateCode() {
  * Une session de communication : ses canaux, ses membres, son gérant et sa matrice de routage.
  * Ne connaît ni les sockets ni le réseau (voir signaling-server.js).
  *
- * Une session commence sans canal. Un membre qui arrive n'est dans aucun canal vocal
+ * Une session commence sans canal. Un membre qui arrive est placé dans le canal par défaut, si le gérant en a
+ * choisi un (defaultChannel) ; sinon dans celui d'où il était parti. Sinon il n'est dans aucun canal vocal
  * (channelId null) : il n'entend personne et personne ne l'entend tant qu'il n'en a pas rejoint un.
  *
  * Matrice « qui parle à qui » : chaque canal a une liste de canaux qu'il entend (`hears`, c'est-à-dire ceux
@@ -110,6 +111,8 @@ class Session {
     this.customRoles = new Map();
     // Rôle donné à qui arrive pour la première fois (choisi par le gérant) : joueur, adjoint, auditeur ou un rôle personnalisé
     this.defaultRole = ROLES.MEMBER;
+    /** Canal où arrive chaque personne qui rejoint la session (choisi par le gérant), null : aucun. Toujours un canal qui existe. */
+    this.defaultChannel = null;
     /** @type {Map<string, { id: string, name: string, hears: Set<string>, broadcast: boolean, priority: boolean }>} */
     this.channels = new Map();
     /** Ordre d'insertion = ordre d'arrivée. */
@@ -181,7 +184,8 @@ class Session {
 
   /* ---------- Membres ---------- */
 
-  addMember(id, nickname, identityToken = null) {
+  /** previousChannelId : retour automatique après une coupure, le canal où il était (null : aucun) ; absent : arrivée normale. */
+  addMember(id, nickname, identityToken = null, { previousChannelId } = {}) {
     // Le gérant parti retrouve toujours sa place
     const returningManager = this.managerId === null && this.isManagerIdentity(identityToken);
     if (this.locked && !returningManager) throw new SessionError(ERROR_CODES.SESSION_LOCKED, 'Cette session est verrouillée par son gérant.');
@@ -197,12 +201,24 @@ class Session {
       throw new SessionError(ERROR_CODES.NICKNAME_TAKEN, `Le pseudo « ${nickname} » est déjà utilisé dans cette session.`);
     }
     const identityHash = identityToken ? hashToken(identityToken) : null;
-    // Parti depuis un canal qui existe toujours : il y revient directement. Sinon, aucun canal à l'arrivée : le membre choisit le sien
-    // (ou le gérant l'y place). Son rôle l'attend s'il en avait un
-    const lastChannel = identityHash ? this.#lastChannels.get(identityHash) : undefined;
-    const channelId = lastChannel && this.channels.has(lastChannel) ? lastChannel : null;
+    const channelId = this.#arrivalChannel(identityHash, previousChannelId);
+    // Son rôle l'attend s'il en avait un
     this.members.set(id, { id, nickname, channelId, connected: true, role: this.#roles.get(identityHash) ?? this.defaultRole, identityToken, identityHash });
     if (this.#managerHash === undefined || returningManager) this.setManager(id);
+  }
+
+  /**
+   * Canal d'un membre qui arrive : le canal par défaut s'il y en a un, sinon celui d'où il était parti s'il existe toujours. Sinon aucun
+   * (null) : il choisit le sien, ou le gérant l'y place.
+   * Après une coupure (previousChannelId), il retrouve sa place d'avant : hors canal s'il l'était, ou son canal si c'est bien celui que
+   * la session a retenu. Ce que dit son application ne suffit pas : on pourrait choisir ainsi un canal où l'on n'a pas le droit d'aller.
+   */
+  #arrivalChannel(identityHash, previousChannelId) {
+    const last = this.#lastChannels.get(identityHash) ?? null;
+    const remembered = this.channels.has(last) ? last : null;
+    if (previousChannelId === null) return null;
+    if (remembered !== null && remembered === previousChannelId) return remembered;
+    return this.defaultChannel ?? remembered;
   }
 
   /**
@@ -262,6 +278,12 @@ class Session {
   setDefaultRole(role) {
     if (!BASE_ROLES.has(role) && !this.customRoles.has(role)) throw new SessionError(ERROR_CODES.ROLE_NOT_FOUND, 'Ce rôle n\'existe plus.');
     this.defaultRole = role;
+  }
+
+  /** Canal où arrivent ceux qui rejoignent ensuite la session (null : aucun) ; ceux déjà là restent où ils sont. */
+  setDefaultChannel(channelId) {
+    if (channelId !== null) this.#channel(channelId);
+    this.defaultChannel = channelId;
   }
 
   /** Crée un rôle personnalisé (id null) ou le modifie : ce qu'il permet change aussitôt pour ceux qui l'ont. */
@@ -339,7 +361,7 @@ class Session {
     this.channels = new Map(others.map((c) => [c.id, c]));
   }
 
-  /** Supprime un canal : ses membres se retrouvent hors canal, les règles qui le citent sont retirées. */
+  /** Supprime un canal : ses membres se retrouvent hors canal, les règles qui le citent sont retirées ; s'il était le canal par défaut, il n'y en a plus. */
   deleteChannel(channelId) {
     this.#channel(channelId);
     this.channels.delete(channelId);
@@ -347,6 +369,7 @@ class Session {
       if (member.channelId === channelId) member.channelId = null;
     }
     for (const channel of this.channels.values()) channel.hears.delete(channelId);
+    if (this.defaultChannel === channelId) this.defaultChannel = null;
   }
 
   /** Le canal `sourceId` parle (ou ne parle plus) au canal `channelId` : celui-ci l'entend quand on y parle en RAD Ext. */
@@ -389,9 +412,9 @@ class Session {
   /**
    * Recrée le nom, les droits, les rôles personnalisés, les canaux et les règles d'un modèle sauvegardé.
    * Les canaux gardent les identifiants du fichier : ce sont les mêmes canaux qu'au lancement précédent.
-   * @param {{ name?: string | null, settings?: object, customRoles?: { id: string, name: string, permissions: string[] }[], channels: { id: string, name: string, hears: string[], broadcast: boolean, priority?: boolean }[] }} template
+   * @param {{ name?: string | null, settings?: object, customRoles?: { id: string, name: string, permissions: string[] }[], defaultRole?: string, defaultChannel?: string | null, channels: { id: string, name: string, hears: string[], broadcast: boolean, priority?: boolean }[] }} template
    */
-  applyTemplate({ channels, name = null, settings = {}, customRoles, defaultRole }) {
+  applyTemplate({ channels, name = null, settings = {}, customRoles, defaultRole, defaultChannel }) {
     this.updateSettings({ name, settings });
     if (customRoles) {
       this.customRoles = new Map(customRoles.map((role) => [role.id, role]));
@@ -408,6 +431,9 @@ class Session {
       if (unknown) throw new SessionError(ERROR_CODES.INVALID, `Modèle invalide : règle vers un canal inconnu (${unknown}).`);
       this.setRouting(id, { hears, broadcast, priority });
     }
+    // Absent d'un ancien modèle : la session garde le sien ; dans les deux cas, seulement s'il fait partie de ses canaux
+    if (defaultChannel !== undefined) this.defaultChannel = defaultChannel;
+    if (!this.channels.has(this.defaultChannel)) this.defaultChannel = null;
   }
 
   /**
@@ -429,6 +455,7 @@ class Session {
       settings: { ...this.settings },
       customRoles: [...this.customRoles.values()],
       defaultRole: this.defaultRole,
+      defaultChannel: this.defaultChannel,
       channels: [...this.channels.values()].map(({ id, name, hears, broadcast, priority }) => ({ id, name, hears: [...hears], broadcast, priority })),
       managerHash: this.#managerHash ?? null,
       managerNickname: this.#managerNickname,
@@ -439,8 +466,8 @@ class Session {
   }
 
   /** La session reprend là où elle en était, sans membres : le gérant reste absent jusqu'à son retour. */
-  restoreState({ name, locked, settings, customRoles, defaultRole, channels, managerHash, managerNickname, roles, lastChannels = {} }) {
-    this.applyTemplate({ name, settings, customRoles, defaultRole, channels });
+  restoreState({ name, locked, settings, customRoles, defaultRole, defaultChannel, channels, managerHash, managerNickname, roles, lastChannels = {} }) {
+    this.applyTemplate({ name, settings, customRoles, defaultRole, defaultChannel, channels });
     this.locked = locked;
     this.#managerHash = managerHash;
     this.#managerNickname = managerNickname;
@@ -653,6 +680,8 @@ class Session {
     return {
       ...state,
       restricted: true,
+      // Le canal par défaut n'est donné que si c'est le sien : les autres canaux ne lui sont pas connus
+      defaultChannel: state.defaultChannel === own ? own : null,
       channels: state.channels.filter((channel) => channel.id === own).map(({ id, name }) => ({ id, name, hears: [], broadcast: false, priority: false })),
       members: state.members
         .filter((member) => member.id === viewerId || (own !== null && member.channelId === own) || this.seesAllChannels(member.id))
@@ -668,6 +697,7 @@ class Session {
       settings: { ...this.settings },
       customRoles: [...this.customRoles.values()],
       defaultRole: this.defaultRole,
+      defaultChannel: this.defaultChannel,
       managerId: this.managerId,
       // Pseudo du gérant quand il est parti (il reprendra sa place à son retour), sinon null
       absentManager: this.managerId === null ? this.#managerNickname : null,
